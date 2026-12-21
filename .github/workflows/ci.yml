@@ -2,13 +2,11 @@ name: CI
 on:
   push:
     branches:
-      - "master"
+      - "main"
     tags:
       - "*"
   pull_request:
   merge_group:
-  schedule:
-    - cron: "0 7 * * *" # 8AM CET/11PM PT
   # for manual re-release of a nightly
   workflow_dispatch:
     inputs:
@@ -31,7 +29,8 @@ jobs:
     env:
       # don't schedule nightlies on forks
       IS_NIGHTLY: ${{ (github.event_name == 'schedule' && github.repository == 'leanprover/lean4') || inputs.action == 'release nightly' }}
-      IS_LEAN4_REPO_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.repository == 'leanprover/lean4' }}
+      # leanplusplus/lean4's releases are tags `v<major>.<minor>.<patch>-lnpp.<n>`, versioned like upstream's
+      IS_LEAN4_REPO_TAG: ${{ startsWith(github.ref, 'refs/tags/') && (github.repository == 'leanprover/lean4' || contains(github.ref, '-lnpp.')) }}
     outputs:
       # The build matrix, dynamically generated here
       matrix: ${{ steps.set-matrix.outputs.matrix }}
@@ -100,10 +99,17 @@ jobs:
           fi
 
       - name: Check for official release
-        if: startsWith(github.ref, 'refs/tags/') && github.repository == 'leanprover/lean4'
+        if: startsWith(github.ref, 'refs/tags/') && (github.repository == 'leanprover/lean4' || contains(github.ref, '-lnpp.'))
         id: set-release
         run: |
           TAG_NAME="${GITHUB_REF##*/}"
+
+          # a fork's release tag is exactly v<major>.<minor>.<patch>-lnpp.<n>: anything else that looks like one
+          # (a typo) fails the run instead of publishing an unversioned release
+          if [[ "${{ github.repository }}" != "leanprover/lean4" && ! "${TAG_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-lnpp\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::${TAG_NAME} is not a release tag v<major>.<minor>.<patch>-lnpp.<n>"
+            exit 1
+          fi
 
           # From https://github.com/fsaintjacques/semver-tool/blob/master/src/semver
 
@@ -132,7 +138,7 @@ jobs:
           fi
 
       - name: Check for custom releases (e.g., not in the main lean repository)
-        if: startsWith(github.ref, 'refs/tags/') && github.repository != 'leanprover/lean4'
+        if: startsWith(github.ref, 'refs/tags/') && github.repository != 'leanprover/lean4' && !contains(github.ref, '-lnpp.')
         id: set-release-custom
         run: |
           TAG_NAME="${GITHUB_REF##*/}"
@@ -165,7 +171,8 @@ jobs:
           if [[ "$CMAKE_PATCH" != "$TAG_PATCH" ]]; then
             ERRORS+="LEAN_VERSION_PATCH: expected $TAG_PATCH, found $CMAKE_PATCH\n"
           fi
-          if [[ "$CMAKE_IS_RELEASE" != "1" ]]; then
+          # a fork tags main as it is: the build sets LEAN_VERSION_IS_RELEASE=1 for the tag
+          if [[ "$CMAKE_IS_RELEASE" != "1" && "${{ github.repository }}" == "leanprover/lean4" ]]; then
             ERRORS+="LEAN_VERSION_IS_RELEASE: expected 1, found $CMAKE_IS_RELEASE\n"
           fi
 
@@ -271,7 +278,10 @@ jobs:
             // use large runners where available (original repo)
             let large = ${{ github.repository == 'leanprover/lean4' }};
             const isPr = "${{ github.event_name }}" == "pull_request";
-            const isPushToMaster = "${{ github.event_name }}" == "push" && "${{ github.ref_name }}" == "master";
+            const isPushToMaster = "${{ github.event_name }}" == "push" && "${{ github.ref_name }}" == "main";
+            // leanplusplus/lean4 and other forks: no lake cache service and no large runners; build and release
+            // Linux x86_64, macOS x86_64 and macOS aarch64 only
+            const fork = ${{ github.repository != 'leanprover/lean4' }};
             const chonk = ${{ steps.runner-fallback.outputs.use-runner }};
             let matrix = [
               /* TODO: to be updated to new LLVM
@@ -313,10 +323,10 @@ jobs:
                 // We are not warning-free yet on all platforms, start with Linux
                 // A stamped build would reject the `.olean`s the cache holds from other commits, so
                 // it neither enables the cache for the build nor transfers it.
-                "CMAKE_OPTIONS": "-DLEAN_EXTRA_CXX_FLAGS=-Werror" + (stamped ? "" : " -DUSE_LAKE_CACHE=ON"),
-                "lake-cache": !stamped,
+                "CMAKE_OPTIONS": "-DLEAN_EXTRA_CXX_FLAGS=-Werror" + (stamped || fork ? "" : " -DUSE_LAKE_CACHE=ON"),
+                "lake-cache": !stamped && !fork,
                 // Round-trips the uploaded cache; `merge-ci` and above only, since it is serial
-                "verify-lake-cache": level >= 1,
+                "verify-lake-cache": level >= 1 && !fork,
               },
               {
                 "name": "Linux RelWithAssert",
@@ -336,7 +346,7 @@ jobs:
                 // Always run on large if available, more reliable regarding timeouts.
                 // Building stage 2 with fsanitize needs > 32GB.
                 "os": large ? (target_stage >= 2 ? "nscloud-ubuntu-24.04-amd64-32x64" : "nscloud-ubuntu-24.04-amd64-8x16") : "ubuntu-latest",
-                "enabled": level >= 2 || fsanitize,
+                "enabled": (level >= 2 && !fork) || fsanitize,
                 "test": true,
                 // turn off custom allocator & symbolic functions to make LSAN do its magic
                 "CMAKE_PRESET": "sanitize",
@@ -361,7 +371,7 @@ jobs:
               {
                 "name": "Linux tsanitize",
                 "os": large ? "nscloud-ubuntu-24.04-amd64-32x64" : "ubuntu-latest",
-                "enabled": (level >= 2 || fsanitize) && target_stage < 2,
+                "enabled": ((level >= 2 && !fork) || fsanitize) && target_stage < 2,
                 "test": true,
                 // turn off custom allocator & symbolic functions to make TSAN do its magic
                 "CMAKE_PRESET": "sanitize-thread",
@@ -382,7 +392,7 @@ jobs:
                 "os": "macos-15-intel",
                 "release": true,
                 "test": false,  // Tier 2 platform
-                "enabled": level >= 2,
+                "enabled": level >= 2 || (fork && level >= 1),
                 "shell": "bash -euxo pipefail {0}",
                 "llvm-url": "https://github.com/leanprover/lean-llvm/releases/download/23.1.3-1/lean-llvm-x86_64-apple-darwin.tar.zst",
                 "prepare-llvm": "../script/prepare-llvm-macos.sh lean-llvm*",
@@ -393,8 +403,8 @@ jobs:
                 "name": "macOS aarch64",
                 // Kept out of the merge queue, where it would be the slowest job; breakage surfaces
                 // on master instead.
-                "enabled": isPushToMaster || level >= 2 || macos_arm,
-                "test": level >= 2,
+                "enabled": isPushToMaster || level >= 2 || macos_arm || fork,
+                "test": level >= 2 || (fork && level >= 1),
                 // standard GH runner only comes with 7GB so use large runner if possible when running tests
                 "os": large && (fast || level >= 2) ? "nscloud-macos-sequoia-arm64-6x14" : "macos-15",
                 "CMAKE_OPTIONS": "-DLEAN_INSTALL_SUFFIX=-darwin_aarch64",
@@ -409,7 +419,7 @@ jobs:
                 "name": "Windows",
                 "os": large && (fast || level >= 2) ? "namespace-profile-windows-amd64-4x16" : "windows-2022",
                 "release": true,
-                "enabled": level >= 2,
+                "enabled": level >= 2 && !fork,
                 "test": true,
                 "shell": "msys2 {0}",
                 "CMAKE_OPTIONS": "-G \"Unix Makefiles\"",
@@ -422,7 +432,7 @@ jobs:
                 "os": "ubuntu-24.04-arm",
                 "CMAKE_OPTIONS": "-DLEAN_INSTALL_SUFFIX=-linux_aarch64",
                 "release": true,
-                "enabled": level >= 2,
+                "enabled": level >= 2 && !fork,
                 "test": true,
                 "shell": "nix develop .#oldGlibcAArch -c bash -euxo pipefail {0}",
                 "llvm-url": "https://github.com/leanprover/lean-llvm/releases/download/23.1.3-1/lean-llvm-aarch64-linux-gnu.tar.zst",
