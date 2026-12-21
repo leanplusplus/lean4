@@ -118,6 +118,12 @@ if sys.platform == "darwin":
     sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
     cmd += ["--target=x86_64-apple-macos11", "-isysroot", sdk]
 else:
+    # a toolchain that bundles clang (the release build) finds its headers and the C library only with
+    # the flags leanc gives it; leanc itself would add the build's own flags (sanitizers) to this check
+    bundled = build_dir / "bin" / "clang"
+    if bundled.exists():
+        cmd[0] = str(bundled)
+        cmd += ["--sysroot", str(build_dir), "-nostdinc", "-isystem", str(build_dir / "include" / "clang")]
     cmd += ["--target=x86_64-unknown-linux-gnu"]
 cmd += [f"-I{build_dir / 'include'}", "-S", "-o", "-", str(c_path)]
 res = subprocess.run(cmd, text=True, capture_output=True)

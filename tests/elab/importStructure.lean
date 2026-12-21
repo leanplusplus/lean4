@@ -70,7 +70,12 @@ def computeOrphanedModules (importGraph : ImportGraph) :
   let onFS ← collectModulesOnFileSystem searchPath #["Init", "Std", "Lean"]
   let imported : HashSet String := #["Init", "Std", "Lean"].foldl (init := ∅)
     (fun sofar root => sofar.insertMany (dfs root importGraph.imports ∅))
-  return onFS.filter (fun module => !imported.contains module)
+  return onFS.filter (fun module => !imported.contains module && !isSeparateLibrary module)
+where
+  /-- `Lean.Compiler.BinCheck` is the root of its own library, `LeanBinCheck` (`lean-bincheck`), which
+  `Lean` does not import. -/
+  isSeparateLibrary (module : String) : Bool :=
+    module == "Lean.Compiler.BinCheck" || module.startsWith "Lean.Compiler.BinCheck."
 
 def computeIllegalReverseImportsOfInitDataOptionCoe (importGraph : ImportGraph) :
     Array String :=

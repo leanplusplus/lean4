@@ -33,7 +33,9 @@ Hint: Using one of these would be unambiguous:
   [apply] `Lean.Grind.IntModule.OfNatModule.zero`
   [apply] `Lean.Grind.Linarith.Expr.zero`
   [apply] `Std.Time.TimeZone.Offset.zero`
+  [apply] `Lean.Compiler.LCNF.Verification.StepsToNext.zero`
   [apply] `Lean.Elab.Tactic.Do.Uses.zero`
+  [apply] `Lean.Compiler.LCNF.Verification.StepsToNext.below.zero`
   [apply] `Lean.Meta.Grind.Arith.Linear.NatStruct.zero`
   [apply] `Lean.Meta.Grind.Arith.Linear.Struct.zero`
 -/
