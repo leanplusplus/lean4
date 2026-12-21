@@ -1322,20 +1322,32 @@ partial def translateToCore (d : Decl .impure)
           return .letDecl x .shared none (.litNat v.toNat) (← go ctx' k)
         | .lit (.nat v) =>
           if ld.type.isPossibleRef then
-            let x ← mintVar ld.binderName true
+            -- Only a `Nat` too big for a scalar is still an object here (`ExplicitBoxing` types the
+            -- rest `tagged`): like a string literal left in a body, a new object the code owns
+            -- (`lean_cstr_to_nat`) and frees with a `dec`.
+            let x ← mintVar ld.binderName true isND
             markStructVar x
-            modify fun s => { s with globalConsts := s.globalConsts.push (x, x) }
-            let ctx' := { ctx with
-              varMap := ctx.varMap.insert ld.fvarId x
-              persistentFVars := ctx.persistentFVars.insert ld.fvarId
-              persistentRootFVars := ctx.persistentRootFVars.insert ld.fvarId
-            }
-            return .letDecl x .shared (some x) (.globalConst x) (← go ctx' k)
+            let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+            return .letDecl x .unique (some x) (.dummyObj x) (← go ctx' k)
           else
             let x ← mintVar ld.binderName false
             let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
             return .letDecl x .shared none (.litNat v) (← go ctx' k)
-        | .lit _ | .erased =>
+        | .lit (.str _) =>
+          -- A string literal left in a body (`compiler.extract_closed false`, or a body
+          -- `extract_closed` does not lift) is a new object the code owns (`lean_mk_string_unchecked`):
+          -- the code frees it with a `dec` when it is done. A lifted one reaches here as a `.fap` of its
+          -- persistent closed constant instead.
+          if ld.type.isPossibleRef then
+            let x ← mintVar ld.binderName true isND
+            markStructVar x
+            let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+            return .letDecl x .unique (some x) (.dummyObj x) (← go ctx' k)
+          else
+            let x ← mintVar ld.binderName false
+            let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
+            return .letDecl x .shared none (.litNat 0) (← go ctx' k)
+        | .erased =>
           if ld.type.isPossibleRef then
             let x ← mintVar ld.binderName true
             markStructVar x
