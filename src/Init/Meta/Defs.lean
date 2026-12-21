@@ -62,8 +62,10 @@ def versionString :=
   else
     (String.Internal.append (String.Internal.append versionStringCore ", commit ") githash)
 
+/-- The repository whose releases this toolchain's `toolchain` names: Lean++'s, `leanplusplus/lean4`
+(`LEANPP.md`), so that `lake new` outside elan writes a `lean-toolchain` elan can install. -/
 def origin :=
-  "leanprover/lean4"
+  "leanplusplus/lean4"
 
 def toolchain :=
   if version.specialDesc ≠ ""  then

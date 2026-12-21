@@ -22,7 +22,8 @@ jobs:
             if ! grep -q "^prelude$" "$file"; then
               failed_files="$failed_files$file\n"
             fi
-          done < <(find src/Lean src/Std src/lake/Lake -name '*.lean' -print0)
+          # Lean.Compiler.BinCheck is the separate LeanBinCheck library (lean-bincheck), not part of Lean
+          done < <(find src/Lean src/Std src/lake/Lake -name '*.lean' -not -path 'src/Lean/Compiler/BinCheck*' -print0)
           if [ -n "$failed_files" ]; then
             echo -e "The following files should use 'prelude':\n$failed_files"
             exit 1
