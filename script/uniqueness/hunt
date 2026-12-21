@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Run the hunters over a range of seeds and compare verdicts.
+
+    script/uniqueness/hunt FIRST_SEED LAST_SEED COUNT [JOBS]
+
+Each generated file is compiled as three programs that differ in their attributes: as written,
+with `@[inline]` on every helper, and with `@[noinline]` on every function. The last is the
+reading by contracts alone: every function is checked against its own signature and callers see
+only signatures. The file as written is also compiled at two other values of `compiler.small`,
+the size up to which the compiler inlines a function nobody asked it to inline.
+
+* A *hole* is a program with no static error whose run prints `shared RC`. It is a defect of the
+  uniqueness check.
+* A *prelude error* is an error in one of the functions every program of a file shares. The
+  prelude is written to be accepted, so one is a defect of the check or of the generator.
+* A *heuristic difference* is a program whose verdict changes with `compiler.small` alone. The
+  source is the same, so it is a defect: no threshold of the optimiser may decide a verdict.
+* Holes, prelude errors, heuristic differences and broken runs set exit status 1.
+* *Rejected only with other attributes* counts programs accepted with `@[noinline]` everywhere and
+  rejected in one of the other two programs. Each one has to be read (see
+  `doc/dev/uniqueness.md`).
+* *Accepted only with other attributes* counts the reverse. That is by design: an `@[inline]`
+  function is checked where it is used.
+"""
+import concurrent.futures, json, os, subprocess, sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+first, last, count = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+jobs = int(sys.argv[4]) if len(sys.argv) > 4 else os.cpu_count() or 4
+HUNTERS = ['fuzz', 'fuzz-parts', 'fuzz-rows', 'fuzz-calls', 'fuzz-rec']
+MODES = ['asis', 'inline', 'noinline']
+SMALLS = ['0', '50']
+
+def run(task):
+    hunter, seed, mode, small = task
+    env = dict(os.environ, HUNT_MODE=mode, HUNT_SMALL=small)
+    p = subprocess.run([sys.executable, os.path.join(here, hunter), str(seed), str(count)],
+                       capture_output=True, text=True, env=env)
+    result, summary = None, ''
+    for line in p.stdout.split('\n'):
+        if line.startswith('RESULT '):
+            result = json.loads(line[7:])
+        elif line.startswith('seed '):
+            summary = line
+    return task, p.returncode, result, summary, p.stdout + p.stderr
+
+tasks = [(h, s, m, '') for h in HUNTERS for s in range(first, last + 1) for m in MODES]
+tasks += [(h, s, 'asis', k) for h in HUNTERS for s in range(first, last + 1) for k in SMALLS]
+results = {}
+holes = prelude = broken = heuristic = 0
+preludes = {}
+total = accepted = fired = 0
+lost = {m: 0 for m in MODES}
+gained = {m: 0 for m in MODES}
+with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+    for task, code, result, summary, out in pool.map(run, tasks):
+        if result is None:
+            broken += 1
+            print('BROKEN', task, out[-2000:])
+            continue
+        results[task] = set(result['rejected'])
+        if task[3] == '':
+            total += count
+            accepted += count - len(result['rejected'])
+            fired += len(result['fired'])
+        preludes[task] = result['stray']
+        if result['holes']:
+            holes += len(result['holes'])
+            print('HOLE', task)
+            print(out[-1500:])
+        if result['stray']:
+            prelude += 1
+            print('PRELUDE', task, result['stray'])
+for h in HUNTERS:
+    for s in range(first, last + 1):
+        sets = {m: results.get((h, s, m, '')) for m in MODES}
+        if None in sets.values():
+            continue
+        for m in ['asis', 'inline']:
+            diff = sets[m] - sets['noinline']
+            gained[m] += len(sets['noinline'] - sets[m])
+            if diff:
+                lost[m] += len(diff)
+                print(f'LOSS {h} seed {s}: accepted with nothing inlined, rejected in {m}: {sorted(diff)[:10]}')
+        for k in SMALLS:
+            other = results.get((h, s, 'asis', k))
+            if other is None:
+                continue
+            diff = other ^ sets['asis']
+            if preludes.get((h, s, 'asis', k)) != preludes.get((h, s, 'asis', '')):
+                heuristic += 1
+                print(f'HEURISTIC {h} seed {s}: the prelude is judged differently at compiler.small={k}')
+            if diff:
+                heuristic += len(diff)
+                print(f'HEURISTIC {h} seed {s}: verdict differs at compiler.small={k}: {sorted(diff)[:10]}')
+print(f'{total} programs run ({len(tasks)} files): accepted {accepted}, marker fired {fired}; '
+      f'holes {holes}, prelude errors {prelude}, heuristic differences {heuristic}, broken runs {broken}; '
+      f'rejected only with other attributes: as written {lost["asis"]}, inline {lost["inline"]}; '
+      f'accepted only with other attributes: as written {gained["asis"]}, inline {gained["inline"]}')
+sys.exit(1 if holes or prelude or broken or heuristic else 0)

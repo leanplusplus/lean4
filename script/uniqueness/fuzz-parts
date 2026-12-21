@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""As `scripts/fuzz`, for structures, pairs and `Option`.
+
+    script/uniqueness/fuzz-parts SEED COUNT        (after building stage 1; `LEAN` names another compiler)
+
+Random functions over a structure with one `@*` field and one plain field, pairs that come from
+functions (fresh halves, one array twice, one half shared), `Option`s, values picked by a branch,
+and arrays kept on the side. Each is run with its flag true and false. A function with no static
+error whose run prints `shared RC` is a soundness hole.
+"""
+import random, subprocess, sys, re, os, tempfile, json
+root=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+LEAN=os.environ.get('LEAN') or os.path.join(root,'build','release','stage1','bin','lean')
+# HUNT_MODE: `asis`, `inline` (every helper and generated function inlined where it is called) or
+# `noinline` (none is). A program's verdict must not depend on it.
+MODE=os.environ.get('HUNT_MODE','asis')
+# HUNT_SMALL: the size up to which the compiler inlines a function nobody asked it to inline.
+SMALL=os.environ.get('HUNT_SMALL','')
+def apply_mode(src):
+    keep=lambda l: l.startswith('@[noinline] def mk ') or re.match(r'@\[noinline\] def g\d+ ', l)
+    out=[]
+    for l in src.split('\n'):
+        if MODE=='inline' and not keep(l):
+            l=re.sub(r'^@\[noinline\] def ', '@[inline] def ', l)
+            l=re.sub(r'^def (f\d+|bump) ', r'@[inline] def \1 ', l)
+        elif MODE=='noinline':
+            l=re.sub(r'^def ', '@[noinline] def ', l)
+        out.append(l)
+    return '\n'.join(out)
+seed=int(sys.argv[1]); N=int(sys.argv[2])
+random.seed(seed)
+HEAD='''set_option compiler.unique.debug true
+@[noinline] def mk (n : Nat) : @* Array Nat := Array.replicate n 7
+def bump (xs : @* Array Nat) (i : Nat) : @* Array Nat := xs.set! i 0
+@[noinline] def bumpCall (xs : @* Array Nat) (i : Nat) : @* Array Nat := xs.set! i 0
+structure BoxF where
+  buf : @* Array Nat
+  other : Array Nat
+@[noinline] def pairFresh (n : Nat) : (@* Array Nat) × (@* Array Nat) := (mk (n + 1), mk (n + 2))
+@[noinline] def pairTwice (n : Nat) : Array Nat × Array Nat := let xs := mk (n + 3); (xs, xs)
+@[noinline] def pairWith (s : Array Nat) (n : Nat) : Array Nat × Array Nat := (s, mk (n + 4))
+@[noinline] def pairSwap (p : Array Nat × Array Nat) : Array Nat × Array Nat := (p.2, p.1)
+@[noinline] def pairId (p : Array Nat × Array Nat) : Array Nat × Array Nat := p
+@[noinline] def pairDup (p : Array Nat × Array Nat) : Array Nat × Array Nat := (p.1, p.1)
+@[noinline] def optOf (xs : Array Nat) (flag : Bool) : Option (Array Nat) := if flag then some xs else none
+@[noinline] def optFresh (n : Nat) (flag : Bool) : Option (@* Array Nat) := if flag then some (mk (n + 5)) else none
+@[noinline] def stealF (c : @* BoxF) : @* Array Nat := c.buf
+@[noinline] def otherF (c : BoxF) : Array Nat := c.other
+@[noinline] def pushF (c : @* BoxF) : @* BoxF := { c with buf := c.buf.push 1 }
+@[noinline] def boxF (n : Nat) : @* BoxF := { buf := mk (n + 6), other := mk (n + 7) }
+@[noinline] def nestF (p : Array Nat × Array Nat) (xs : Array Nat) : (Array Nat × Array Nat) × Array Nat := (p, xs)
+@[noinline] def unnestF (q : (Array Nat × Array Nat) × Array Nat) : Array Nat × Array Nat := q.1
+@[noinline] def nestIdF (q : (Array Nat × Array Nat) × Array Nat) : (Array Nat × Array Nat) × Array Nat := q
+'''
+# HUNT_MARKERS=manual: the compiler's contract markers are off, as in a normal build, and the two
+# prelude functions that write to an array report a shared one themselves. The debug build is not
+# the code that ships: a marker makes its parameter owned.
+if os.environ.get('HUNT_MARKERS')=='manual':
+    HEAD=HEAD.replace('set_option compiler.unique.debug true\n','').replace(':= xs.set! i 0',':= (dbgTraceIfShared "manual" xs).set! i 0')
+    assert HEAD.count('dbgTraceIfShared')==2
+def gen(k):
+    lines=[]; arrs=['s']; depth=0; fresh=[0]
+    def nv():
+        fresh[0]+=1; return f'a{fresh[0]}'
+    def arr(): return random.choice(arrs)
+    def expr():
+        c=random.choice(['var','var','mk','cbuf','cother','p1','p2','push'])
+        if c=='var': return arr()
+        if c=='mk': return f'(mk (n + {random.randint(8,12)}))'
+        if c=='cbuf': return 'c.buf'
+        if c=='cother': return 'c.other'
+        if c=='p1': return 'p.1'
+        if c=='p2': return 'p.2'
+        return f'({arr()}.push 1)'
+    lines.append('  let p := '+random.choice(['pairFresh n','pairTwice n','pairWith s n','pairFresh (n + 1)']))
+    for _ in range(random.randint(1,4)):
+        ind='  '*(depth+1)
+        op=random.choice(['name','name','setbuf','setother','newpair','pswap','pid','pdup','choose','opt','pushc','destruct','nest','nest','nestfn','loop'])
+        if op=='name':
+            v=nv(); lines.append(f'{ind}let {v} := {expr()}'); arrs.append(v)
+        elif op=='setbuf': lines.append(f'{ind}let c := {{ c with buf := {expr()} }}')
+        elif op=='setother': lines.append(f'{ind}let c := {{ c with other := {expr()} }}')
+        elif op=='newpair': lines.append(f'{ind}let p := ({expr()}, {expr()})')
+        elif op=='pswap': lines.append(f'{ind}let p := pairSwap p')
+        elif op=='pid': lines.append(f'{ind}let p := pairId p')
+        elif op=='pdup': lines.append(f'{ind}let p := pairDup p')
+        elif op=='pushc': lines.append(f'{ind}let c := pushF c')
+        elif op=='choose':
+            v=nv(); lines.append(f'{ind}let {v} := if flag then {expr()} else {expr()}'); arrs.append(v)
+        elif op=='destruct':
+            v=nv(); w=nv(); lines.append(f'{ind}let ({v}, {w}) := p'); arrs+= [v,w]
+            lines.append(f'{ind}let p := ({random.choice([v,w,expr()])}, {random.choice([v,w,expr()])})')
+        elif op=='nest':
+            # a pair of pairs, built here, then taken apart again
+            v=nv(); w=nv(); x=nv()
+            lines.append(f'{ind}let q := (p, {expr()})')
+            if random.random()<0.5: lines.append(f'{ind}let q := nestIdF q')
+            lines.append(f'{ind}let {v} := q.1.1')
+            lines.append(f'{ind}let {w} := q.1.2')
+            lines.append(f'{ind}let {x} := q.2')
+            lines.append(f'{ind}let p := ({random.choice([v,w,x])}, {random.choice([v,w,x,expr()])})')
+            arrs+=[v,w,x]
+        elif op=='nestfn':
+            v=nv()
+            lines.append(f'{ind}let q := nestF p {expr()}')
+            lines.append(f'{ind}let {v} := q.2')
+            lines.append(f'{ind}let p := {random.choice(["unnestF q","q.1","(q.1.2, q.1.1)"])}')
+            arrs.append(v)
+        elif op=='loop':
+            # a `for` loop that returns early carries the box two constructors down
+            v=nv()
+            lines.append(f'{ind}let (c, {v}) := Id.run do')
+            lines.append(f'{ind}  let mut c := c')
+            lines.append(f'{ind}  let mut acc := {expr()}')
+            lines.append(f'{ind}  for x in s do')
+            lines.append(f'{ind}    if x == 99 then return (c, acc)')
+            lines.append(f'{ind}    c := {random.choice(["pushF c","{ c with buf := c.buf.push x }","{ c with buf := acc }","{ c with other := acc }"])}')
+            lines.append(f'{ind}    acc := {random.choice(["acc.push x","acc","c.other","c.buf"])}')
+            lines.append(f'{ind}  return (c, acc)')
+            arrs.append(v)
+        elif op=='opt':
+            v=nv(); src=random.choice([f'optOf {expr()} flag', 'optFresh n flag', f'optOf {expr()} true'])
+            lines.append(f'{ind}match {src} with\n{ind}| none => 0\n{ind}| some {v} =>'); depth+=1; arrs.append(v)
+    terms=[]
+    for a in random.sample(arrs, min(len(arrs), random.randint(0,2))):
+        terms.append(random.choice([f'(bump {a} 0).size', f'{a}.size', f'(bumpCall {a} 0).size']))
+    terms.append(random.choice(['(bump p.1 0).size','(bump p.2 0).size','p.1.size + p.2.size','(bump p.1 0).size + (bump p.2 0).size','0','0','0']))
+    terms.append(random.choice(['(stealF c).size','(bump (stealF c) 0).size','(pushF c).other.size','(otherF c).size','(bump c.buf 0).size','(bump c.other 0).size','0','0','0']))
+    random.shuffle(terms)
+    body='\n'.join(lines)+'\n'+'  '*(depth+1)+' + '.join(terms)
+    return f'def f{k} (c : @* BoxF) (s : Array Nat) (n : Nat) (flag : Bool) : Nat :=\n{body}\n'
+src=HEAD; spans={}; gspans={}
+for k in range(N):
+    start=src.count('\n')+1
+    src+=gen(k)
+    spans[k]=(start, src.count('\n'))
+    gs=src.count('\n')+1
+    src+=f'@[noinline] def g{k} (n : Nat) (flag : Bool) : Nat :=\n  let s := mk (n + 3)\n  f{k} (boxF n) s n flag + s.size\n'
+    gspans[k]=(gs, src.count('\n'))
+    src+=f'#eval IO.println "== {k}"\n#eval g{k} 2 true\n#eval g{k} 2 false\n'
+src=apply_mode(src)
+work=os.environ.get('HUNT_DIR') or tempfile.mkdtemp(prefix='hunt')
+os.makedirs(work, exist_ok=True)
+path=os.path.join(work, f'P{seed}{MODE}{SMALL and "s"+SMALL}.lean')
+open(path,'w').write(src)
+p=subprocess.run([LEAN,'-DElab.inServer=true','-DmaxErrors=100000','-Dcompiler.postponeCompile=false']+([f'-Dcompiler.small={SMALL}'] if SMALL else [])+[path],capture_output=True,text=True)
+out=p.stdout+p.stderr
+ran=len(set(re.findall(r'^== (\d+)',out,re.M)))
+if ran<N:
+    # The compiler stopped early; without this every program after that would count as accepted.
+    print(f'BROKEN seed {seed} {MODE}: exit status {p.returncode}, {ran} of {N} programs ran')
+    print(out[-1500:])
+    sys.exit(2)
+errlines={int(m.group(1)) for m in re.finditer(r'\.lean:(\d+):\d+: error: ',out)}
+rejected={k for k,(a,b) in spans.items() if any(a<=l<=b for l in errlines)}
+grej={k for k,(a,b) in gspans.items() if any(a<=l<=b for l in errlines)}
+stray=[l for l in errlines if not any(a<=l<=b for a,b in list(spans.values())+list(gspans.values()))]
+fired=set(); cur=None; tags={}
+for line in out.split('\n'):
+    m=re.match(r'== (\d+)',line)
+    if m: cur=int(m.group(1))
+    elif line.startswith('shared RC') and cur is not None:
+        fired.add(cur); tags.setdefault(cur,set()).add(line)
+holes=sorted(fired-rejected-grej)
+print(f'seed {seed} {MODE}: {N} programs, rejected {len(rejected)}, caller-only rejected {len(grej-rejected)}, marker fired {len(fired)}, HOLES {holes}, stray error lines {len(stray)}')
+for k in holes[:3]:
+    print(sorted(tags[k])); a,b=spans[k]; print('\n'.join(src.split('\n')[a-1:b]))
+if stray: print('stray:', sorted(stray)[:5])
+print('RESULT ' + json.dumps(dict(rejected=sorted(rejected|grej), fired=sorted(fired), holes=holes, stray=sorted(stray))))
+sys.exit(1 if holes or stray else 0)

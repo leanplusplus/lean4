@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""As `scripts/fuzz`, for closures and lending.
+
+    script/uniqueness/fuzz-calls SEED COUNT        (after building stage 1; `LEAN` names another compiler)
+
+Closures that capture arrays and update them in place, called directly, once or twice, or handed
+to functions that call them once or twice; arrays lent to functions that only look, or that hand
+the lent array back, alone or inside an `Option` or a pair; values picked by a branch. Each
+function is run with its flag true and false. No static error and `shared RC` printed is a hole.
+"""
+import random, subprocess, sys, re, os, tempfile, json
+root=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+LEAN=os.environ.get('LEAN') or os.path.join(root,'build','release','stage1','bin','lean')
+# HUNT_MODE: `asis`, `inline` (every helper and generated function inlined where it is called) or
+# `noinline` (none is). A program's verdict must not depend on it.
+MODE=os.environ.get('HUNT_MODE','asis')
+# HUNT_SMALL: the size up to which the compiler inlines a function nobody asked it to inline.
+SMALL=os.environ.get('HUNT_SMALL','')
+def apply_mode(src):
+    keep=lambda l: l.startswith('@[noinline] def mk ') or re.match(r'@\[noinline\] def g\d+ ', l)
+    out=[]
+    for l in src.split('\n'):
+        if MODE=='inline' and not keep(l):
+            l=re.sub(r'^@\[noinline\] def ', '@[inline] def ', l)
+            l=re.sub(r'^def (f\d+|bump) ', r'@[inline] def \1 ', l)
+        elif MODE=='noinline':
+            l=re.sub(r'^def ', '@[noinline] def ', l)
+        out.append(l)
+    return '\n'.join(out)
+seed=int(sys.argv[1]); N=int(sys.argv[2])
+random.seed(seed)
+HEAD='''set_option compiler.unique.debug true
+@[noinline] def mk (n : Nat) : @* Array Nat := Array.replicate n 7
+def bump (xs : @* Array Nat) (i : Nat) : @* Array Nat := xs.set! i 0
+@[noinline] def bumpCall (xs : @* Array Nat) (i : Nat) : @* Array Nat := xs.set! i 0
+@[noinline] def applyOnceF (f : Array Nat → Array Nat) (x : Array Nat) : Array Nat := f x
+@[noinline] def applyTwiceF (f : Array Nat → Array Nat) (x : Array Nat) : Array Nat := f (f x)
+@[noinline] def callKF (k : Unit → Array Nat) : Array Nat := k ()
+@[noinline] def callK2F (k : Unit → Array Nat) : Nat := (k ()).size + (k ()).size
+@[noinline] def peekF (xs : @& Array Nat) : Nat := xs.size
+@[noinline] def keepF (xs : @& Array Nat) : Array Nat := xs
+@[noinline] def wrapF (xs : @& Array Nat) : Option (Array Nat) := some xs
+@[noinline] def pairOfF (xs : @& Array Nat) : Array Nat × Nat := (xs, 0)
+@[noinline] def pushOtherF (xs : @* Array Nat) (o : @& Array Nat) : @* Array Nat := xs.push o.size
+@[noinline] def idF (xs : Array Nat) : Array Nat := xs
+'''
+# HUNT_MARKERS=manual: the compiler's contract markers are off, as in a normal build, and the two
+# prelude functions that write to an array report a shared one themselves. The debug build is not
+# the code that ships: a marker makes its parameter owned.
+if os.environ.get('HUNT_MARKERS')=='manual':
+    HEAD=HEAD.replace('set_option compiler.unique.debug true\n','').replace(':= xs.set! i 0',':= (dbgTraceIfShared "manual" xs).set! i 0')
+    assert HEAD.count('dbgTraceIfShared')==2
+def gen(k):
+    lines=['  let a0 := mk (n + 1)','  let b0 := mk (n + 2)']
+    arrs=['a0','b0','s']; ks=[]; fs=[]; nats=[]; depth=0; cnt=[0]
+    def nv(p):
+        cnt[0]+=1; return f'{p}{cnt[0]}'
+    def arr(): return random.choice(arrs)
+    for _ in range(random.randint(2,6)):
+        ind='  '*(depth+1)
+        op=random.choice(['mk','thunk','thunk','fn','fn','fnid','pap','callk','callk','callK','callK2','apply1','apply2','direct','keep','peek','wrap','pairof','choose','id','pushother'])
+        if op=='mk':
+            v=nv('a'); lines.append(f'{ind}let {v} := mk (n + {random.randint(3,9)})'); arrs.append(v)
+        elif op=='thunk':
+            v=nv('k'); lines.append(f'{ind}let {v} := fun (_ : Unit) => {random.choice(["bump","bumpCall"])} {arr()} 0'); ks.append(v)
+        elif op=='fn':
+            v=nv('f'); lines.append(f'{ind}let {v} := fun (y : Array Nat) => (bump {arr()} 0).push y.size'); fs.append(v)
+        elif op=='fnid':
+            v=nv('f'); lines.append(f'{ind}let {v} := fun (y : Array Nat) => bump y 0'); fs.append(v)
+        elif op=='pap':
+            v=nv('f'); lines.append(f'{ind}let {v} := fun (y : Array Nat) => pushOtherF {arr()} y'); fs.append(v)
+        elif op=='callk' and ks:
+            v=nv('a'); lines.append(f'{ind}let {v} := {random.choice(ks)} ()'); arrs.append(v)
+        elif op=='callK' and ks:
+            v=nv('a'); lines.append(f'{ind}let {v} := callKF {random.choice(ks)}'); arrs.append(v)
+        elif op=='callK2' and ks:
+            v=nv('m'); lines.append(f'{ind}let {v} := callK2F {random.choice(ks)}'); nats.append(v)
+        elif op=='apply1' and fs:
+            v=nv('a'); lines.append(f'{ind}let {v} := applyOnceF {random.choice(fs)} {arr()}'); arrs.append(v)
+        elif op=='apply2' and fs:
+            v=nv('a'); lines.append(f'{ind}let {v} := applyTwiceF {random.choice(fs)} {arr()}'); arrs.append(v)
+        elif op=='direct' and fs:
+            v=nv('a'); lines.append(f'{ind}let {v} := {random.choice(fs)} {arr()}'); arrs.append(v)
+        elif op=='keep':
+            v=nv('a'); lines.append(f'{ind}let {v} := keepF {arr()}'); arrs.append(v)
+        elif op=='id':
+            v=nv('a'); lines.append(f'{ind}let {v} := idF {arr()}'); arrs.append(v)
+        elif op=='peek':
+            v=nv('m'); lines.append(f'{ind}let {v} := peekF {arr()}'); nats.append(v)
+        elif op=='pushother':
+            v=nv('a'); lines.append(f'{ind}let {v} := pushOtherF {arr()} {arr()}'); arrs.append(v)
+        elif op=='pairof':
+            v=nv('a'); lines.append(f'{ind}let {v} := (pairOfF {arr()}).1'); arrs.append(v)
+        elif op=='choose':
+            v=nv('a'); lines.append(f'{ind}let {v} := if flag then {arr()} else {arr()}'); arrs.append(v)
+        elif op=='wrap':
+            v=nv('a'); lines.append(f'{ind}match wrapF {arr()} with\n{ind}| none => 0\n{ind}| some {v} =>'); depth+=1; arrs.append(v)
+    terms=list(nats)
+    for a in random.sample(arrs, min(len(arrs), random.randint(1,3))):
+        terms.append(random.choice([f'(bump {a} 0).size', f'{a}.size', f'(bumpCall {a} 0).size', f'{a}.size']))
+    for c in random.sample(ks, min(len(ks), random.randint(0,1))):
+        terms.append(random.choice([f'({c} ()).size', f'(callKF {c}).size', f'callK2F {c}']))
+    for c in random.sample(fs, min(len(fs), random.randint(0,1))):
+        terms.append(random.choice([f'({c} {arr()}).size', f'(applyOnceF {c} {arr()}).size', f'(applyTwiceF {c} {arr()}).size']))
+    random.shuffle(terms)
+    body='\n'.join(lines)+'\n'+'  '*(depth+1)+' + '.join(terms)
+    return f'def f{k} (s : Array Nat) (n : Nat) (flag : Bool) : Nat :=\n{body}\n'
+src=HEAD; spans={}; gspans={}
+for k in range(N):
+    start=src.count('\n')+1
+    src+=gen(k)
+    spans[k]=(start, src.count('\n'))
+    gs=src.count('\n')+1
+    src+=f'@[noinline] def g{k} (n : Nat) (flag : Bool) : Nat :=\n  let s := mk (n + 3)\n  f{k} s n flag + s.size\n'
+    gspans[k]=(gs, src.count('\n'))
+    src+=f'#eval IO.println "== {k}"\n#eval g{k} 2 true\n#eval g{k} 2 false\n'
+src=apply_mode(src)
+work=os.environ.get('HUNT_DIR') or tempfile.mkdtemp(prefix='hunt')
+os.makedirs(work, exist_ok=True)
+path=os.path.join(work, f'C{seed}{MODE}{SMALL and "s"+SMALL}.lean')
+open(path,'w').write(src)
+p=subprocess.run([LEAN,'-DElab.inServer=true','-DmaxErrors=100000','-Dcompiler.postponeCompile=false']+([f'-Dcompiler.small={SMALL}'] if SMALL else [])+[path],capture_output=True,text=True)
+out=p.stdout+p.stderr
+ran=len(set(re.findall(r'^== (\d+)',out,re.M)))
+if ran<N:
+    # The compiler stopped early; without this every program after that would count as accepted.
+    print(f'BROKEN seed {seed} {MODE}: exit status {p.returncode}, {ran} of {N} programs ran')
+    print(out[-1500:])
+    sys.exit(2)
+errlines={int(m.group(1)) for m in re.finditer(r'\.lean:(\d+):\d+: error: ',out)}
+rejected={k for k,(a,b) in spans.items() if any(a<=l<=b for l in errlines)}
+grej={k for k,(a,b) in gspans.items() if any(a<=l<=b for l in errlines)}
+stray=[l for l in errlines if not any(a<=l<=b for a,b in list(spans.values())+list(gspans.values()))]
+fired=set(); cur=None; tags={}
+for line in out.split('\n'):
+    m=re.match(r'== (\d+)',line)
+    if m: cur=int(m.group(1))
+    elif line.startswith('shared RC') and cur is not None:
+        fired.add(cur); tags.setdefault(cur,set()).add(line)
+holes=sorted(fired-rejected-grej)
+print(f'seed {seed} {MODE}: {N} programs, rejected {len(rejected)}, caller-only rejected {len(grej-rejected)}, marker fired {len(fired)}, HOLES {holes}, stray error lines {len(stray)}')
+for k in holes[:3]:
+    print(sorted(tags[k])); a,b=spans[k]; print('\n'.join(src.split('\n')[a-1:b]))
+if stray: print('stray:', sorted(stray)[:5])
+print('RESULT ' + json.dumps(dict(rejected=sorted(rejected|grej), fired=sorted(fired), holes=holes, stray=sorted(stray))))
+sys.exit(1 if holes or stray else 0)

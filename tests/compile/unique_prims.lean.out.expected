@@ -1,0 +1,16 @@
+empty 0 4
+push 5 9
+pop 0 3
+set 12
+Error: index out of bounds
+set, out of range 0
+uset 4 4
+swap 8 8 0
+read 2 4
+read and keep 26
+bytes 5
+Error: index out of bounds
+bytes, out of range 5
+copy 3 2 4 2 3
+string 5 14
+mark 1 4

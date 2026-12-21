@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Hunt for programs the checker accepts whose marker fires.
+
+    script/uniqueness/fuzz SEED COUNT        (after building stage 1; `LEAN` names another compiler)
+
+Writes COUNT random functions over an array of rows: reads under two index variables (`[i]!` and
+the checked form), stores of shared, fresh and previously read rows, push, pop, swap, `modify`,
+`map`, taking a row out, and rows kept on the side. Each is run with the indices equal, different
+and out of range. A function with no static error whose run prints `shared RC` is a soundness
+hole; it is printed and the exit status is 1. A clean run says the
+element rules survive this family of programs, nothing more.
+"""
+import random, subprocess, sys, re, os, tempfile, json
+root=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+LEAN=os.environ.get('LEAN') or os.path.join(root,'build','release','stage1','bin','lean')
+# HUNT_MODE: `asis`, `inline` (every helper and generated function inlined where it is called) or
+# `noinline` (none is). A program's verdict must not depend on it.
+MODE=os.environ.get('HUNT_MODE','asis')
+# HUNT_SMALL: the size up to which the compiler inlines a function nobody asked it to inline.
+SMALL=os.environ.get('HUNT_SMALL','')
+def apply_mode(src):
+    keep=lambda l: l.startswith('@[noinline] def mk ') or re.match(r'@\[noinline\] def g\d+ ', l)
+    out=[]
+    for l in src.split('\n'):
+        if MODE=='inline' and not keep(l):
+            l=re.sub(r'^@\[noinline\] def ', '@[inline] def ', l)
+            l=re.sub(r'^def (f\d+|bump) ', r'@[inline] def \1 ', l)
+        elif MODE=='noinline':
+            l=re.sub(r'^def ', '@[noinline] def ', l)
+        out.append(l)
+    return '\n'.join(out)
+seed=int(sys.argv[1]); N=int(sys.argv[2])
+random.seed(seed)
+HEAD='''set_option compiler.unique.debug true
+@[noinline] def mk (n : Nat) : @* Array Nat := Array.replicate n 7
+def bump (xs : @* Array Nat) (i : Nat) : @* Array Nat := xs.set! i 0
+@[noinline] def bumpCall (xs : @* Array Nat) (i : Nat) : @* Array Nat := xs.set! i 0
+@[noinline] def bumpAllF (xss : @* Array (@* Array Nat)) : @* Array (@* Array Nat) := xss.map (bump · 0)
+@[noinline] def rowsF (n : Nat) : @* Array (@* Array Nat) := ((Array.mkEmpty 3).push (mk (n+1))).push (mk (n+2)) |>.push (mk (n+3))
+'''
+# HUNT_MARKERS=manual: the compiler's contract markers are off, as in a normal build, and the two
+# prelude functions that write to an array report a shared one themselves. The debug build is not
+# the code that ships: a marker makes its parameter owned.
+if os.environ.get('HUNT_MARKERS')=='manual':
+    HEAD=HEAD.replace('set_option compiler.unique.debug true\n','').replace(':= xs.set! i 0',':= (dbgTraceIfShared "manual" xs).set! i 0')
+    assert HEAD.count('dbgTraceIfShared')==2
+def gen(k):
+    lines=[]; rows=[]; fresh=0
+    idx=lambda: random.choice(['i','j'])
+    depth=0
+    n=random.randint(2,6)
+    for _ in range(n):
+        op=random.choice(['read!','read?','setS','setF','setR','push','pushR','pop','swap','map','modify','size','take'])
+        ind='  '*(depth+1)
+        if op=='read!':
+            v=f'r{len(rows)}'; rows.append(v); lines.append(f'{ind}let {v} := xss[{idx()}]!')
+        elif op=='read?':
+            v=f'r{len(rows)}'; rows.append(v)
+            lines.append(f'{ind}match xss[{idx()}]? with\n{ind}| none => 0\n{ind}| some {v} =>'); depth+=1
+        elif op=='setS': lines.append(f'{ind}let xss := xss.set! {idx()} s')
+        elif op=='setF': lines.append(f'{ind}let xss := xss.set! {idx()} (mk (i + {random.randint(4,9)}))')
+        elif op=='setR' and rows: lines.append(f'{ind}let xss := xss.set! {idx()} {random.choice(rows)}')
+        elif op=='push': lines.append(f'{ind}let xss := xss.push s')
+        elif op=='pushR' and rows: lines.append(f'{ind}let xss := xss.push {random.choice(rows)}')
+        elif op=='pop': lines.append(f'{ind}let xss := xss.pop')
+        elif op=='swap': lines.append(f'{ind}let xss := xss.swapIfInBounds i j')
+        elif op=='map': lines.append(f'{ind}let xss := bumpAllF xss')
+        elif op=='modify': lines.append(f'{ind}let xss := xss.modify {idx()} (bump · 0)')
+        elif op=='take':
+            v=f'r{len(rows)}'; rows.append(v)
+            lines.append(f'{ind}let ({v}, xss) := xss.swapAt! {idx()} #[]')
+    terms=[]
+    for r in rows:
+        c=random.choice(['bump','size','none','bump'])
+        if c=='bump': terms.append(f'(bump {r} 0).size')
+        elif c=='size': terms.append(f'{r}.size')
+    c=random.choice(['map','size','first','none'])
+    if c=='map': terms.append('(bumpAllF xss).size')
+    elif c=='size': terms.append('xss.size')
+    elif c=='first': terms.append(f'(bump xss[{idx()}]! 0).size')
+    if random.random()<0.5: terms.append('s.size')
+    random.shuffle(terms)
+    body='\n'.join(lines)+'\n'+'  '*(depth+1)+(' + '.join(terms) if terms else '0')
+    return f'def f{k} (xss : @* Array (@* Array Nat)) (s : Array Nat) (i j : Nat) : Nat :=\n{body}\n'
+src=HEAD; spans={}; gspans={}
+for k in range(N):
+    start=src.count('\n')+1
+    d=gen(k); src+=d
+    spans[k]=(start, src.count('\n'))
+    gs=src.count('\n')+1
+    src+=f'@[noinline] def g{k} (n i j : Nat) : Nat :=\n  let s := mk (n + 3)\n  f{k} (rowsF n) s i j + s.size\n'
+    gspans[k]=(gs, src.count('\n'))
+    src+=f'#eval IO.println "== {k}"\n#eval g{k} 2 0 0\n#eval g{k} 2 0 1\n#eval g{k} 2 1 7\n'
+src=apply_mode(src)
+work=os.environ.get('HUNT_DIR') or tempfile.mkdtemp(prefix='hunt')
+os.makedirs(work, exist_ok=True)
+path=os.path.join(work, f'F{seed}{MODE}{SMALL and "s"+SMALL}.lean')
+open(path,'w').write(src)
+p=subprocess.run([LEAN,'-DElab.inServer=true','-DmaxErrors=100000','-Dcompiler.postponeCompile=false']+([f'-Dcompiler.small={SMALL}'] if SMALL else [])+[path],capture_output=True,text=True)
+out=p.stdout+p.stderr
+ran=len(set(re.findall(r'^== (\d+)',out,re.M)))
+if ran<N:
+    # The compiler stopped early; without this every program after that would count as accepted.
+    print(f'BROKEN seed {seed} {MODE}: exit status {p.returncode}, {ran} of {N} programs ran')
+    print(out[-1500:])
+    sys.exit(2)
+errlines=set(); other=0
+for m in re.finditer(r'\.lean:(\d+):\d+: error: (.*)',out):
+    errlines.add(int(m.group(1)))
+rejected={k for k,(a,b) in spans.items() if any(a<=l<=b for l in errlines)}
+grej={k for k,(a,b) in gspans.items() if any(a<=l<=b for l in errlines)}
+stray=[l for l in errlines if not any(a<=l<=b for a,b in list(spans.values())+list(gspans.values()))]
+fired=set(); cur=None; tags={}
+for line in out.split('\n'):
+    m=re.match(r'== (\d+)',line)
+    if m: cur=int(m.group(1))
+    elif line.startswith('shared RC') and cur is not None:
+        fired.add(cur); tags.setdefault(cur,set()).add(line)
+holes=sorted(fired-rejected-grej)
+print(f'seed {seed} {MODE}: {N} programs, rejected {len(rejected)}, caller-only rejected {len(grej-rejected)}, marker fired {len(fired)}, HOLES {holes}, stray error lines {len(stray)}')
+for k in holes[:3]:
+    print(sorted(tags[k])); a,b=spans[k]; print('\n'.join(src.split('\n')[a-1:b]))
+if stray: print('stray:', sorted(stray)[:5])
+print('RESULT ' + json.dumps(dict(rejected=sorted(rejected|grej), fired=sorted(fired), holes=holes, stray=sorted(stray))))
+sys.exit(1 if holes or stray else 0)

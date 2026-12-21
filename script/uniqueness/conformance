@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Score the built-in uniqueness check against the first prototype's suite.
+
+    script/uniqueness/conformance <lean-unique>/UniqueTest <out dir> [lean binary]
+
+The suite is the `UniqueTest` directory of github.com/posix4e/lean-unique: programs with the
+verdict of the first checker and what each run printed. Each file is made self-contained (the
+files it imported come first, `#guard_msgs` expectations are removed and recorded, run-time
+markers are kept) and compiled with the fork. A *run* is one `#eval`.
+
+For every run in which a contract marker fires (`shared RC uniq:...`) there must be a static
+error: one that names the marker, or one in a function the run reaches upstream of it. The
+definitions whose verdict differs from the first checker's are listed in `<out dir>/rows.json`.
+"""
+import json, os, re, subprocess, sys
+
+annotate = '--annotate' in sys.argv
+sys.argv = [a for a in sys.argv if a != '--annotate']
+src, out = sys.argv[1], sys.argv[2]
+root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+lean = sys.argv[3] if len(sys.argv) > 3 else os.path.join(root, 'build', 'release', 'stage1', 'bin', 'lean')
+os.makedirs(out, exist_ok=True)
+
+GUARD = re.compile(r'/--((?:(?!-/).)*?)-/\s*\n#guard_msgs[^\n]*\bin\s*\n', re.S)
+
+def body(name, keep_evals):
+    """Text of UniqueTest/<name>.lean without imports and expectations, and what it expected."""
+    text = open(f'{src}/{name}.lean').read()
+    imports = re.findall(r'^import UniqueTest\.(\w+)', text, re.M)
+    text = re.sub(r'^import .*\n', '', text, flags=re.M)
+    text = re.sub(r'^set_option unique\.strip true in\n', '', text, flags=re.M)
+    expects = []
+    def drop(m):
+        expects.append(m.group(1).strip())
+        return f'--EXPECT {len(expects) - 1}\n'
+    text = GUARD.sub(drop, text)
+    if not keep_evals:
+        text = re.sub(r'^--EXPECT \d+\n#eval[^\n]*\n(?:[ \t]+[^\n]*\n)*', '', text, flags=re.M)
+        text = re.sub(r'^#eval[^\n]*\n(?:[ \t]+[^\n]*\n)*', '', text, flags=re.M)
+    return imports, text, expects
+
+def closure(name, seen):
+    for dep in body(name, False)[0]:
+        if dep not in seen:
+            closure(dep, seen)
+            seen.append(dep)
+    return seen
+
+# In the new design a result is unique only if its type says so.
+COMMON_PATCH = [
+    ('@[noinline] def mk (n : Nat) : Array Nat := Array.replicate n 7',
+     '@[noinline] def mk (n : Nat) : @* Array Nat := claim% "mk" (Array.replicate n 7)'),
+]
+
+# The first checker inferred what unannotated functions need and return. With `--annotate` the
+# suite's unannotated helpers get the signatures this design asks the programmer to write.
+ANNOTATE = [
+    ('def ident (xs : Array Nat) : Array Nat :=', 'def ident (xs : @*? Array Nat) : @*? Array Nat :='),
+    ('def plainPush (xs : Array Nat) : Array Nat :=', 'def plainPush (xs : @*? Array Nat) : @*? Array Nat :='),
+    ('def mapPlain (xss : Array (Array Nat)) : Array (Array Nat) :=',
+     'def mapPlain (xss : @* Array (@* Array Nat)) : @* Array (@* Array Nat) :='),
+    ('def plainPair (n : Nat) : Array Nat × Array Nat :=', 'def plainPair (n : Nat) : @* Array Nat × @* Array Nat :='),
+    ('def wrapped (n : Nat) : Array Nat × Array Nat :=', 'def wrapped (n : Nat) : @* Array Nat × @* Array Nat :='),
+    ('def partition (xs : Array Nat) : Array Nat × Array Nat :=',
+     'def partition (xs : @& Array Nat) : @* Array Nat × @* Array Nat :='),
+    ('def splitLoop (xs : @& Array Nat) (i : Nat) (acc : Array Nat × Array Nat) :\n    Array Nat × Array Nat :=',
+     'def splitLoop (xs : @& Array Nat) (i : Nat) (acc : @* Array Nat × @* Array Nat) :\n    @* Array Nat × @* Array Nat :='),
+    ('def nested (n : Nat) : (Array Nat × Array Nat) × Array Nat :=',
+     'def nested (n : Nat) : (@* Array Nat × @* Array Nat) × @* Array Nat :='),
+    ('def deepStep (k : Nat) (b : Option Nat × (CounterL × Nat)) : Option Nat × (CounterL × Nat) :=',
+     'def deepStep (k : Nat) (b : Option Nat × (@* CounterL × Nat)) : Option Nat × (@* CounterL × Nat) :='),
+]
+annotated = set()
+
+rows = []
+drows = []
+for f in sorted(os.listdir(src)):
+    if not f.endswith('.lean') or f[:-5] in ('Common', 'Module'):
+        continue
+    name = f[:-5]
+    parts = ['set_option compiler.unique.debug true\n']
+    for dep in closure(name, []):
+        t = re.sub(r'^--EXPECT \d+\n', '', body(dep, False)[1], flags=re.M)
+        for a, b in COMMON_PATCH:
+            t = t.replace(a, b)
+        parts.append(f'-- from {dep}.lean\n{t}\n')
+    prefix = ''.join(parts)
+    _, text, expects = body(name, True)
+    whole = prefix + f'-- from {name}.lean\n' + text
+    if annotate:
+        for a, b in ANNOTATE:
+            if a in whole:
+                annotated.add(a)
+                whole = whole.replace(a, b)
+    lines = whole.split('\n')
+    # Commands: a line starting in column 0 that begins a declaration or an eval, to the next one.
+    starts = [i for i, l in enumerate(lines)
+              if re.match(r'(@\[|private |partial |unsafe |noncomputable |def |structure |inductive |instance |abbrev |theorem |#eval|mutual|namespace|end |--EXPECT)', l)]
+    cmds = []
+    pending = None
+    first = len(prefix.split('\n'))
+    for k, i in enumerate(starts):
+        j = starts[k + 1] if k + 1 < len(starts) else len(lines)
+        l = lines[i]
+        if l.startswith('--EXPECT'):
+            pending = expects[int(l.split()[1])]
+            continue
+        if l.startswith('@[') and not re.search(r'\b(def|structure|instance|abbrev)\b', l):
+            continue
+        m = re.search(r'\b(?:def|structure|inductive|abbrev|instance)\s+([^\s:({\[]+)', l)
+        cmds.append(dict(start=i + 1, end=j, eval=l.startswith('#eval'), text=l.strip(),
+                         name=m.group(1) if m else None, expect=pending, own=i >= first - 1))
+        pending = None
+    path = f'{out}/{name}.lean'
+    open(path, 'w').write('\n'.join(lines))
+    p = subprocess.run([lean, '--json', '-DElab.inServer=true','-DmaxErrors=100000', '-Dcompiler.postponeCompile=false', path],
+                       capture_output=True, text=True)
+    msgs = []
+    for l in (p.stdout + p.stderr).split('\n'):
+        l = l.strip()
+        if l.startswith('{'):
+            try:
+                d = json.loads(l)
+                msgs.append((d['pos']['line'], d['severity'], d['data']))
+            except Exception:
+                msgs.append((0, 'raw', l))
+        elif l:
+            msgs.append((0, 'raw', l))
+    for c in cmds:
+        c['msgs'] = [(s, d) for (ln, s, d) in msgs if c['start'] <= ln <= c['end']]
+    stray = [(ln, s, d) for (ln, s, d) in msgs if not any(c['start'] <= ln <= c['end'] for c in cmds)]
+    # What a run reaches: definitions named, transitively, in the text of what it calls.
+    defs = {c['name']: c for c in cmds if c['name']}
+    body_of = {n: '\n'.join(lines[c['start'] - 1:c['end']]) for n, c in defs.items()}
+    words = {n: set(re.findall(r"[A-Za-z_][A-Za-z0-9_.'!?]*", t)) for n, t in body_of.items()}
+    short = {}
+    for n in defs:
+        short.setdefault(n.split('.')[-1], []).append(n)
+    def reach(ws, seen):
+        for w in ws:
+            parts = w.split('.')
+            for n in ([w] if w in defs else []) + [n for part in parts for n in short.get(part, [])]:
+                if n not in seen:
+                    seen.add(n)
+                    reach(words[n], seen)
+        return seen
+    for c in cmds:
+        if not (c['eval'] and c['own']):
+            continue
+        rs = reach(set(re.findall(r"[A-Za-z_][A-Za-z0-9_.'!?]*", c['text'])), set())
+        old_rej = sorted(n for n in rs if defs[n]['expect'] and 'error' in defs[n]['expect'][:60])
+        new_rej = sorted(n for n in rs if any(s == 'error' for s, _ in defs[n]['msgs']))
+        new_msgs = [d for n in sorted(rs) for s, d in defs[n]['msgs'] if s == 'error']
+        outp = ' | '.join(d.strip().replace('\n', ' / ') for _, d in c['msgs'])
+        rows.append(dict(file=name, run=c['text'], old_rej=old_rej, new_rej=new_rej,
+                         old_fire='shared RC uniq:' in (c['expect'] or ''), new_fire='shared RC uniq:' in outp,
+                         claim='shared RC claim:' in outp,
+                         old_out=(c['expect'] or '').replace('\n', ' / '), new_out=outp, new_msgs=new_msgs))
+    # Definitions, one row each, for the static comparison.
+    for c in cmds:
+        if c['eval'] or not c['own'] or not c['name']:
+            continue
+        drows.append(dict(file=name, name=c['name'], old='reject' if 'error' in (c['expect'] or '')[:60] else 'accept',
+                          new='reject' if any(s == 'error' for s, _ in c['msgs']) else 'accept',
+                          old_msg=(c['expect'] or '').replace('\n', ' ')[:300],
+                          new_msg=' | '.join(d.replace('\n', ' ') for s, d in c['msgs'] if s == 'error')[:400]))
+    for ln, s_, d in stray:
+        if s_ == 'error':
+            print('stray error', name, ln, d[:200])
+
+json.dump(dict(runs=rows, defs=drows), open(f'{out}/rows.json', 'w'), indent=1)
+def explained(r):
+    """Every marker that fired is named by an error in something the run reaches."""
+    # A tag may end in `#` and a position below the binder.
+    for f, b in set((f, b.split('#')[0]) for f, b in re.findall(r'shared RC uniq:([^\s/]+)/(\S+)', r['new_out'])):
+        last = f.split('.')[-1]
+        pat = (r'the result of `[^`]*%s` is declared unique' % re.escape(last)) if b == 'result' \
+            else (r'`[^`]*%s` needs `%s` unique' % (re.escape(last), re.escape(b)))
+        if not any(re.search(pat, m) for m in r['new_msgs']):
+            return False
+    return True
+if annotate:
+    print(f'signatures rewritten: {len(annotated)} of {len(ANNOTATE)}')
+fires = [r for r in rows if r['new_fire']]
+named = [r for r in fires if explained(r)]
+upstream = [r for r in fires if not explained(r) and r['new_rej']]
+claims = [r for r in fires if not explained(r) and not r['new_rej'] and r['claim']]
+unsound = [r for r in fires if not explained(r) and not r['new_rej'] and not r['claim']]
+print(f'{len(rows)} runs; a contract marker fires in {len(fires)}: an error names the marker in {len(named)}, '
+      f'an error upstream of it in {len(upstream)}, a false claim in {len(claims)}, nothing in {len(unsound)}')
+for r in upstream:
+    print('  upstream:', r['file'], r['run'], '<-', r['new_msgs'][0].replace('\n', ' ')[:150])
+for r in unsound:
+    print('  UNSOUND?', r['file'], r['run'], '->', r['new_out'][:160])
+quiet_ok = [r for r in rows if not r['new_fire'] and not r['new_rej']]
+quiet_rej = [r for r in rows if not r['new_fire'] and r['new_rej']]
+print(f'quiet and accepted: {len(quiet_ok)}; quiet but something reached is rejected: {len(quiet_rej)}')
+both = [d for d in drows]
+import collections
+print('definitions, first checker/this one:', dict(collections.Counter((d['old'], d['new']) for d in both)))
+for k in [('accept', 'reject'), ('reject', 'accept')]:
+    print(' ', k[0], '->', k[1] + ':', ' '.join(sorted(d['name'] for d in both if (d['old'], d['new']) == k)))
+sys.exit(1 if unsound else 0)

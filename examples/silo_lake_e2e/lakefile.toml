@@ -1,0 +1,23 @@
+name = "silo-lake-e2e"
+defaultTargets = ["SiloLakeE2E", "silo_lake_e2e"]
+
+[[lean_lib]]
+name = "SiloLakeE2E"
+roots = ["SiloLakeE2E.Kernels", "SiloLakeE2E.Proofs", "SiloLakeE2E.Gate"]
+
+[[lean_exe]]
+name = "silo_lake_e2e"
+root = "Main"
+
+[[lean_lib]]
+name = "SiloLakeLeak"
+roots = ["SiloLakeLeak.Impl", "SiloLakeLeak.Spec"]
+
+[[lean_exe]]
+name = "silo_lake_leak"
+root = "LeakMain"
+
+[[lean_exe]]
+name = "silo_lake_strict_cfg"
+root = "StrictMain"
+secretAudit = "strict"
