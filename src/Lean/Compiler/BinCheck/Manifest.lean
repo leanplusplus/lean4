@@ -118,9 +118,12 @@ def Tier.ofString? (s : String) : Option Tier :=
   | "equivalence" => some .equivalence
   | _             => none
 
-/-- Pointer-passed secret object/buffer argument. Every byte reachable through `reg` is treated as secret. -/
+/-- Pointer-passed secret object/buffer argument. Every scalar byte reachable through `reg` is
+    treated as secret; the first `ptrFields` 8-byte object-pointer slots at offsets `[8, 8 + 8*ptrFields)`
+    hold public pointers to child secret heap objects (e.g., `lean_ctor_object` `m_objs[]`). -/
 structure ObjShape where
-  reg : String
+  reg       : String
+  ptrFields : Nat := 0
   deriving Repr, BEq, DecidableEq, Inhabited
 
 /-- Per-symbol audit contract in `.secret.json`. -/
@@ -131,6 +134,8 @@ structure SymbolSpec where
   objShapes            : List ObjShape := []
   expectWipeBytes      : Nat := 0
   expectStackWipeBytes : Nat := 0
+  /-- True when the function returns a public heap pointer to a secret object (e.g. `@* SecretFe`). -/
+  retIsObjPtr          : Bool := false
   tier                 : Tier := .fast
   expectClean          : Bool := true
   expectedKinds        : List String := []
@@ -298,22 +303,24 @@ def parseJson (s : String) : Except String JsonVal := do
 /-! ## Manifest JSON Serialization & Deserialization -/
 
 def ObjShape.toJson (o : ObjShape) : JsonVal :=
-  .jObj [
-    ("reg", .jStr o.reg)
-  ]
+  let ptrFieldsEntry : List (String × JsonVal) :=
+    if o.ptrFields > 0 then [("ptrFields", .jInt (Int.ofNat o.ptrFields))] else []
+  .jObj ([("reg", .jStr o.reg)] ++ ptrFieldsEntry)
 
 def SymbolSpec.toJson (s : SymbolSpec) : JsonVal :=
   let stackFields : List (String × JsonVal) :=
     if s.expectStackWipeBytes > 0 then
       [("expectStackWipeBytes", .jInt (Int.ofNat s.expectStackWipeBytes))]
     else []
+  let retObjFields : List (String × JsonVal) :=
+    if s.retIsObjPtr then [("retIsObjPtr", .jBool true)] else []
   .jObj ([
     ("symbol", .jStr s.symbol),
     ("secretRegs", .jArr (s.secretRegs.map .jStr)),
     ("pubRegs", .jArr (s.pubRegs.map .jStr)),
     ("objShapes", .jArr (s.objShapes.map ObjShape.toJson)),
     ("expectWipeBytes", .jInt (Int.ofNat s.expectWipeBytes))
-  ] ++ stackFields ++ [
+  ] ++ stackFields ++ retObjFields ++ [
     ("tier", .jStr s.tier.toString),
     ("expectClean", .jBool s.expectClean),
     ("expectedKinds", .jArr (s.expectedKinds.map .jStr))
@@ -353,12 +360,15 @@ private def asStringList : JsonVal → Except String (List String)
 def ObjShape.fromJson : JsonVal → Except String ObjShape
   | .jObj fs => do
     for (k, _) in fs do
-      if k != "reg" then
-        throw s!"unsupported objShape field '{k}' (only 'reg' is used by the analyzer)"
+      if k != "reg" && k != "ptrFields" then
+        throw s!"unsupported objShape field '{k}' (only 'reg' and optional 'ptrFields' are used by the analyzer)"
     let reg ← match lookupField fs "reg" with
       | some v => asString v
       | none   => .error "objShape missing 'reg'"
-    .ok { reg }
+    let ptrFields ← match lookupField fs "ptrFields" with
+      | some v => asNat v
+      | none   => .ok 0
+    .ok { reg, ptrFields }
   | _ => .error "expected JSON object for objShape"
 
 def SymbolSpec.fromJson : JsonVal → Except String SymbolSpec
@@ -382,6 +392,9 @@ def SymbolSpec.fromJson : JsonVal → Except String SymbolSpec
     let expectStackWipeBytes ← match lookupField fs "expectStackWipeBytes" with
       | some v => asNat v
       | none   => .ok 0
+    let retIsObjPtr ← match lookupField fs "retIsObjPtr" with
+      | some v => asBool v
+      | none   => .ok false
     let tier ← match lookupField fs "tier" with
       | some v => do
         let ts ← asString v
@@ -397,9 +410,63 @@ def SymbolSpec.fromJson : JsonVal → Except String SymbolSpec
       | none   => .ok []
     .ok {
       symbol, secretRegs, pubRegs, objShapes,
-      expectWipeBytes, expectStackWipeBytes, tier, expectClean, expectedKinds
+      expectWipeBytes, expectStackWipeBytes, retIsObjPtr, tier, expectClean, expectedKinds
     }
   | _ => .error "expected JSON object for symbol entry"
+
+/-- Soundly merge a non-empty list of ICF-folded `SymbolSpec` aliases that share the exact same
+    compiled machine-code address:
+    - `secretRegs`: union of all normalized secret scalar registers;
+    - `objShapes`: union of all normalized object-pointer registers (taking the conservative minimum
+      `ptrFields` when the same register appears in multiple aliases, and excluding registers that
+      are scalar-secret in any alias);
+    - `pubRegs`: intersection of normalized `pubRegs` minus all secret/object registers;
+    - `expectWipeBytes` / `expectStackWipeBytes`: maximum across all aliases;
+    - `retIsObjPtr`: conjunction across all aliases. -/
+def mergeIcfSpecs (isa : Isa) (primarySymbol : String) (specs : List SymbolSpec) : SymbolSpec :=
+  match specs with
+  | [] => { symbol := primarySymbol }
+  | [s] => { s with symbol := primarySymbol }
+  | first :: rest =>
+    let all := first :: rest
+    let addUnique (acc : List String) (r : String) : List String :=
+      if acc.contains r then acc else acc ++ [r]
+    let secretRegs := all.foldl (fun acc s =>
+      s.secretRegs.foldl (fun a r => addUnique a (isa.normalizeReg r)) acc) []
+    let upsertShape (acc : List ObjShape) (sh : ObjShape) : List ObjShape :=
+      let nr := isa.normalizeReg sh.reg
+      if secretRegs.contains nr then acc
+      else
+        match acc.find? (fun x => x.reg == nr) with
+        | none => acc ++ [{ reg := nr, ptrFields := sh.ptrFields }]
+        | some _ =>
+          acc.map (fun x =>
+            if x.reg == nr then
+              { x with ptrFields := if x.ptrFields ≤ sh.ptrFields then x.ptrFields else sh.ptrFields }
+            else x)
+    let objShapes := all.foldl (fun acc s =>
+      s.objShapes.foldl upsertShape acc) []
+    let objRegs := objShapes.map (·.reg)
+    let firstPub := first.pubRegs.map isa.normalizeReg
+    let pubRegs := firstPub.filter (fun r =>
+      !secretRegs.contains r && !objRegs.contains r &&
+      rest.all (fun s => (s.pubRegs.map isa.normalizeReg).contains r))
+    let maxNat (a b : Nat) : Nat := if a >= b then a else b
+    let expectWipeBytes := all.foldl (fun m s => maxNat m s.expectWipeBytes) 0
+    let expectStackWipeBytes := all.foldl (fun m s => maxNat m s.expectStackWipeBytes) 0
+    let retIsObjPtr := all.all (·.retIsObjPtr)
+    {
+      symbol := primarySymbol
+      secretRegs
+      pubRegs
+      objShapes
+      expectWipeBytes
+      expectStackWipeBytes
+      retIsObjPtr
+      tier := first.tier
+      expectClean := all.all (·.expectClean)
+      expectedKinds := first.expectedKinds
+    }
 
 def SecretManifest.fromJson (defaultIsa : Isa := .arm64) : JsonVal → Except String SecretManifest
   | .jObj fs => do

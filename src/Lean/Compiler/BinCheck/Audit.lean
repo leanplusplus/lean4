@@ -696,6 +696,12 @@ structure AbsState where
   /-- An unknown callee was handed a pointer into this frame: it may have written
       secrets anywhere in it, so every later stack load is secret. -/
   frameEscaped  : Bool := false
+  /-- Number of leading 8-byte Lean object pointer fields (at offsets `8, 16, ..., 8*n`)
+      per input `objId` from `ObjShape.ptrFields` (public pointers to inner secret objects). -/
+  objPtrFields  : List (Nat × Nat) := []
+  /-- Public pointer values (`.objPtr`, `.objAny`, `.spOff`, `.glob`) spilled to exact
+      8-byte stack slots `(offset, val)` so callee-saved pointer spills preserve provenance. -/
+  stackPtrs     : List (Int × AbsVal) := []
   deriving Repr, BEq, Inhabited
 
 def AbsState.getRegRaw (st : AbsState) (isa : Isa) (nr : String) : AbsVal :=
@@ -763,9 +769,22 @@ private def unionSlotList (a b : List (Int × Nat)) : List (Int × Nat) :=
 private def interPairList (a b : List (Nat × Int)) : List (Nat × Int) :=
   a.filter (fun x => b.contains x)
 
+private def interStackPtrs (a b : List (Int × AbsVal)) : List (Int × AbsVal) :=
+  a.filterMap fun (off, va) =>
+    match b.find? (fun p => p.1 == off) with
+    | some (_, vb) =>
+      let j := joinVal va vb
+      match j with
+      | .objPtr _ _ | .objAny _ | .spOff _ | .glob => some (off, j)
+      | _ => none
+    | none => none
+
+private def interObjPtrFields (a b : List (Nat × Nat)) : List (Nat × Nat) :=
+  a.filter (fun x => b.contains x)
+
 /-- Join two abstract states at a CFG merge point:
     - Register taint, `flagsTaint`, `stackSecret` and the frame flags use MAY-join (union).
-    - `wipedObjBytes` uses MUST-join (intersection). -/
+    - `wipedObjBytes`, `stackPtrs`, and `objPtrFields` use MUST-join (intersection). -/
 def joinAbsState (isa : Isa) (a b : AbsState) : AbsState :=
   let keys :=
     let ka := a.regs.map Prod.fst
@@ -773,12 +792,14 @@ def joinAbsState (isa : Isa) (a b : AbsState) : AbsState :=
     kb.foldl (fun acc k => if acc.contains k then acc else k :: acc) ka
   let mergedRegs := keys.map (fun k => (k, joinVal (a.getRegRaw isa k) (b.getRegRaw isa k)))
   {
-    regs          := mergedRegs
-    flagsTaint    := a.flagsTaint || b.flagsTaint
-    stackSecret   := unionSlotList a.stackSecret b.stackSecret
-    wipedObjBytes := interPairList a.wipedObjBytes b.wipedObjBytes
+    regs            := mergedRegs
+    flagsTaint      := a.flagsTaint || b.flagsTaint
+    stackSecret     := unionSlotList a.stackSecret b.stackSecret
+    wipedObjBytes   := interPairList a.wipedObjBytes b.wipedObjBytes
     frameAddrLeaked := a.frameAddrLeaked || b.frameAddrLeaked
-    frameEscaped  := a.frameEscaped || b.frameEscaped
+    frameEscaped    := a.frameEscaped || b.frameEscaped
+    objPtrFields    := interObjPtrFields a.objPtrFields b.objPtrFields
+    stackPtrs       := interStackPtrs a.stackPtrs b.stackPtrs
   }
 
 /-- Build the initial abstract entry state for `spec` on `isa`.
@@ -795,7 +816,9 @@ def initAbsState (isa : Isa) (spec : SymbolSpec) : AbsState :=
   let rec addObjs : Nat → List ObjShape → AbsState → AbsState
     | _, [], st => st
     | idx, o :: rest, st =>
-      addObjs (idx + 1) rest (st.setReg isa o.reg (.objPtr idx 0))
+      let st' := st.setReg isa o.reg (.objPtr idx 0)
+      let st'' := if o.ptrFields > 0 then { st' with objPtrFields := (idx, o.ptrFields) :: st'.objPtrFields } else st'
+      addObjs (idx + 1) rest st''
   let st2 := addObjs 0 spec.objShapes st1
   spec.secretRegs.foldl (fun st r => st.setReg isa r .sec) st2
 
@@ -872,12 +895,26 @@ def isAllocTarget (target : String) : Bool :=
     "mi_malloc_aligned", "mi_zalloc_aligned", "mi_heap_malloc", "mi_heap_malloc_small"
   ] || strStartsWith b "lean_alloc_"
 
+private def isObjPtrFieldOffset (st : AbsState) (objId : Nat) (off : Int) : Option Nat :=
+  match st.objPtrFields.find? (fun p => p.1 == objId) with
+  | none => none
+  | some (_, nPtrs) =>
+    if 8 ≤ off && off < 8 + Int.ofNat (8 * nPtrs) && (off - 8) % 8 == 0 then
+      some ((off - 8) / 8).toNat
+    else none
+
+private def isTrackableStackPtr : AbsVal → Bool
+  | .objPtr _ _ | .objAny _ | .spOff _ | .glob => true
+  | _ => false
+
 /-- Evaluate the abstract value of a source operand; `width` is the instruction's access width.
 
 Memory:
 * secret base or index → secret (and reported separately as `secret-addr`);
-* through a pointer into a manifest object → secret;
-* exact stack slot → secret iff it overlaps a range that may hold a secret;
+* through a pointer into a manifest object → public `.objPtr` if loading a declared 8-byte
+  pointer field (`ptrFields`), otherwise secret;
+* exact stack slot → secret iff it overlaps a range that may hold a secret; if public and
+  holding a tracked spilled 8-byte pointer, restores that pointer provenance;
 * global data (`rip`-relative / absolute, or through a `glob` pointer) with a public index → public;
 * through ANY other base (a public value that is not a tracked pointer) → secret. -/
 def evalAbsOperand (isa : Isa) (st : AbsState) (width : Nat) : Operand → AbsVal
@@ -891,10 +928,25 @@ def evalAbsOperand (isa : Isa) (st : AbsState) (width : Nat) : Operand → AbsVa
     if bv.isSecret || ivSecret then .sec
     else
       match bv with
-      | .objPtr _ _ | .objAny _ => .sec
+      | .objPtr id objBase =>
+        match iv with
+        | none =>
+          if width == 8 then
+            match isObjPtrFieldOffset st id (objBase + disp) with
+            | some fIdx => .objPtr (1000 + id * 32 + fIdx) 0
+            | none      => .sec
+          else .sec
+        | some _ => .sec
+      | .objAny _ => .sec
       | .spOff off =>
         match iv with
-        | none => if st.isStackSecret (off + disp) (accessWidth width) then .sec else .pub
+        | none =>
+          if st.isStackSecret (off + disp) (accessWidth width) then .sec
+          else if width == 8 then
+            match st.stackPtrs.find? (fun p => p.1 == off + disp) with
+            | some (_, pv) => pv
+            | none         => .pub
+          else .pub
         | some .pub | some .pubZero =>
           if st.frameEscaped || !st.stackSecret.isEmpty then .sec else .pub
         | some _ => .sec
@@ -1116,15 +1168,25 @@ def stepStoreAbs (isa : Isa) (width wrWidth : Nat) (zeroStore : Bool) (srcVal : 
       match bv, idx with
       | .spOff spBase, none =>
         let slot := spBase + disp
+        let aw := accessWidth width
+        let stackPtrs' := st.stackPtrs.filter (fun p => !(slotOverlaps slot aw (p.1, 8)))
         if srcVal.isSecret then
-          { o with st := st.markStackSecret slot (accessWidth width), spills := o.spills + 1 }
+          let st1 := { st with stackPtrs := stackPtrs' }
+          { o with st := st1.markStackSecret slot aw, spills := o.spills + 1 }
         else
-          { o with st := st.clearStackSecret slot wrWidth }
+          let stackPtrs'' :=
+            if wrWidth == 8 && isTrackableStackPtr srcVal then (slot, srcVal) :: stackPtrs'
+            else stackPtrs'
+          let st1 := { st with stackPtrs := stackPtrs'' }
+          { o with st := st1.clearStackSecret slot wrWidth }
       | .spOff _, some _ =>
         -- stack slot at an unknown offset: nothing can be cleared, a secret cannot be tracked
-        if srcVal.isSecret then o.addIssue "untracked-secret-store" untrackedStoreDetail else o
+        let o1 := { o with st := { st with stackPtrs := [] } }
+        if srcVal.isSecret then o1.addIssue "untracked-secret-store" untrackedStoreDetail else o1
       | .objPtr objId objBase, none =>
-        if zeroStore then { o with st := st.addWipedBytes objId (objBase + disp) wrWidth }
+        if zeroStore then
+          let st' := if objId < 900 then st.addWipedBytes objId (objBase + disp) wrWidth else st
+          { o with st := st' }
         else { o with st := leak (st.dropWipedRange objId (objBase + disp) (accessWidth width)) }
       | .objPtr objId _, some _ | .objAny objId, _ =>
         -- somewhere in the object: a zero does not count as a wipe, a non-zero may undo one
@@ -1514,32 +1576,47 @@ private def callVisibleGprs : Isa → List String
 * Callee-saved registers and the stack pointer are assumed preserved (ABI).
 * If an unknown callee can see a pointer into this frame, every later stack load is secret.
 * An unknown callee may rewrite any object, so bytes wiped so far no longer count. -/
-def stepCallAbs (isa : Isa) (ins : Instr) (st : AbsState) : AbsState :=
+private def matchesTargetName (target cand : String) : Bool :=
+  calleeBaseName target == calleeBaseName cand
+
+def stepCallAbs (isa : Isa) (ins : Instr) (st : AbsState)
+    (secretObjRetTargets : List String := []) : AbsState :=
   let target := (ins.operands.findSome? fun | .label nm _ => some nm | _ => none).getD ""
-  let known := isAllocTarget target || isFreeTarget target
+  let isAlloc := isAllocTarget target
+  let isFree := isFreeTarget target
+  let isObjRet := secretObjRetTargets.any (matchesTargetName target)
+  let known := isAlloc || isFree
   let retReg := match isa with | .x86_64 => "rax" | .arm64 => "x0"
   let sees := (callVisibleGprs isa).any (fun r => (st.getRegRaw isa r).isStackPtr)
   let escaped := st.frameEscaped || (!known && (st.frameAddrLeaked || sees))
   let st1 := (callerSavedRegs isa).foldl (fun s r => s.setRegRaw isa r .sec) st
-  let st2 := st1.setRegRaw isa retReg (if known then .pub else .sec)
+  let retVal : AbsVal :=
+    if isAlloc then .objPtr 999 0
+    else if isFree then .pub
+    else if isObjRet then .objPtr 998 0
+    else .sec
+  let st2 := st1.setRegRaw isa retReg retVal
   { st2 with
     flagsTaint := true
     frameEscaped := escaped
+    stackPtrs := if escaped then [] else st.stackPtrs
     wipedObjBytes := if known then st.wipedObjBytes else [] }
 
-def stepAbsFull (isa : Isa) (ins : Instr) (st : AbsState) : StepOut :=
+def stepAbsFull (isa : Isa) (ins : Instr) (st : AbsState)
+    (secretObjRetTargets : List String := []) : StepOut :=
   let m := normMnem ins.mnemonic
   if isNopMnem m || isBranchOp isa m || isRetOp isa m then
     { st }
   else if isCallOp isa m then
-    { st := stepCallAbs isa ins st }
+    { st := stepCallAbs isa ins st secretObjRetTargets }
   else
     match isa with
     | .arm64  => stepArm64Abs ins st
     | .x86_64 => stepX86Abs ins st
 
-def stepAbs (isa : Isa) (ins : Instr) (st : AbsState) : AbsState :=
-  (stepAbsFull isa ins st).st
+def stepAbs (isa : Isa) (ins : Instr) (st : AbsState)
+    (secretObjRetTargets : List String := []) : AbsState :=
+  (stepAbsFull isa ins st secretObjRetTargets).st
 
 /-! ### CFG Successor Computation & All-Path Fixed-Point Iteration -/
 
@@ -1588,7 +1665,8 @@ private def succIndices (isa : Isa) (addrs : Array Nat) (idx : Nat) (ins : Instr
     reachable entry `AbsState` for every instruction index and whether the iteration
     reached a fixed point within its round budget. A `false` there means the states
     are NOT an over-approximation and the caller must fail the symbol. -/
-def computeFixedPoint (isa : Isa) (spec : SymbolSpec) (fn : FnIR) : Array (Option AbsState) × Bool :=
+def computeFixedPoint (isa : Isa) (spec : SymbolSpec) (fn : FnIR)
+    (secretObjRetTargets : List String := []) : Array (Option AbsState) × Bool :=
   let instrs := fn.instrs.toArray
   let n := instrs.size
   if n == 0 then (#[], true)
@@ -1623,7 +1701,7 @@ def computeFixedPoint (isa : Isa) (spec : SymbolSpec) (fn : FnIR) : Array (Optio
             match states[idx]? with
             | some (some st) =>
               let ins := instrs[idx]
-              let outSt := stepAbs isa ins st
+              let outSt := stepAbs isa ins st secretObjRetTargets
               let succs := succIndices isa addrs idx ins
               propagateSuccs outSt succs states changed
             | _ => (states, changed)
@@ -1686,11 +1764,12 @@ Finding kinds: `secret-branch`, `secret-indirect-branch`, `secret-addr`, `secret
 `non-doit`, `untracked-secret-store`, `unwiped-stack-spill`, `missing-wipe`, `assert-call`,
 `outlined-call`, and the fail-closed kinds `unparsed-line`, `unmodelled-instruction`
 and `no-fixpoint`. -/
-def auditFn (isa : Isa) (spec : SymbolSpec) (fn : FnIR) : AuditReport := Id.run do
+def auditFn (isa : Isa) (spec : SymbolSpec) (fn : FnIR)
+    (secretObjRetTargets : List String := []) : AuditReport := Id.run do
   let instrs := fn.instrs.toArray
   let n := instrs.size
   let addrs := instrs.map Instr.addr
-  let (states, converged) := computeFixedPoint isa spec fn
+  let (states, converged) := computeFixedPoint isa spec fn secretObjRetTargets
   let entryAddr := (fn.instrs.head?.map Instr.addr).getD 0
   let mut secBr : Nat := 0
   let mut secAddr : Nat := 0
@@ -1720,7 +1799,7 @@ def auditFn (isa : Isa) (spec : SymbolSpec) (fn : FnIR) : AuditReport := Id.run 
     let some (some st) := states[idx]? | continue
     let mk (kind detail : String) : Violation :=
       { kind, addr := ins.addr, mnemonic := ins.mnemonic, detail }
-    let out := stepAbsFull isa ins st
+    let out := stepAbsFull isa ins st secretObjRetTargets
     let stAfter := out.st
     spillStores := spillStores + out.spills
     if instrHasSecretBranch isa ins st then

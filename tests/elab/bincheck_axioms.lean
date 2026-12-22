@@ -35,3 +35,9 @@ analyzer on positive and negative x86-64 machine-code controls.
 /-- info: 'Lean.Compiler.BinCheck.Sail.sail_stack_wipe_zero' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Lean.Compiler.BinCheck.Sail.sail_stack_wipe_zero
+
+/-- info: 'Lean.Compiler.BinCheck.MachOArm64.parseMachO64Arm64' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Lean.Compiler.BinCheck.MachOArm64.parseMachO64Arm64
+
+#assert_all_axioms Lean.Compiler.BinCheck

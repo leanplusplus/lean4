@@ -7,6 +7,7 @@ import Lean.Compiler.BinCheck.Manifest
 import Lean.Compiler.BinCheck.Doit
 import Lean.Compiler.BinCheck.Binary
 import Lean.Compiler.BinCheck.Audit
+import Lean.Compiler.BinCheck.MachOArm64
 import Lean.Compiler.BinCheck.Sail.Types
 import Lean.Compiler.BinCheck.Sail.DecoderX86
 import Lean.Compiler.BinCheck.Sail.ElfExtract

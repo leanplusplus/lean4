@@ -1259,13 +1259,32 @@ public def isElf64X86Binary (binFile : FilePath) : IO Bool := do
   let eMachine := bs[18]!.toNat + bs[19]!.toNat * 256
   return (eType == 2 || eType == 3) && eMachine == 62
 
+/-- Check whether `binFile` is a linked 64-bit little-endian ARM64 Mach-O binary
+(`MH_EXECUTE`, `MH_PRELOAD`, `MH_DYLIB`, `MH_BUNDLE`, or `MH_KEXT_BUNDLE`). -/
+public def isMachO64Arm64Binary (binFile : FilePath) : IO Bool := do
+  unless (← binFile.pathExists) do return false
+  let bs ← IO.FS.withFile binFile .read fun h => h.read 16
+  if bs.size < 16 then return false
+  -- Little-endian MH_MAGIC_64 (0xfeedfacf -> bytes cf fa ed fe)
+  let magicOk :=
+    bs[0]! == 0xcf && bs[1]! == 0xfa && bs[2]! == 0xed && bs[3]! == 0xfe
+  if !magicOk then return false
+  let cputype :=
+    bs[4]!.toNat + bs[5]!.toNat * 256 + bs[6]!.toNat * 65536 + bs[7]!.toNat * 16777216
+  let filetype :=
+    bs[12]!.toNat + bs[13]!.toNat * 256 + bs[14]!.toNat * 65536 + bs[15]!.toNat * 16777216
+  let linkedType :=
+    filetype == 2 || filetype == 5 || filetype == 6 || filetype == 8 || filetype == 11
+  return cputype == 0x0100000c && linkedType
+
 /-- Run post-link constant-time binary verification for `binFile` against `manifestFile`.
-- On x86-64 ELF64 outputs: runs built-in `lean-bincheck sail-audit --strict` via the toolchain
-  sysroot path (`PATH=/nonexistent` safe, zero `objdump`), removing `binFile` and clearing its
+- On linked x86-64 ELF64 and linked ARM64 Mach-O outputs: runs built-in
+  `lean-bincheck sail-audit --strict` via the toolchain sysroot path (`PATH=/nonexistent` safe,
+  zero `objdump`, with ICF alias union on folded symbols), removing `binFile` and clearing its
   file hash on failure.
-- On non-x86-64 outputs (e.g., macOS arm64 Mach-O, Linux arm64 ELF):
+- On unsupported binary targets (e.g., Linux arm64 ELF, RISC-V, WASM):
   * `SecretAudit.default`: emits a visible `logWarning` noting that `@[secret]` post-link
-    `sail-audit` was skipped because `binFile` is not x86-64 ELF64 (ARM64/Mach-O TODO) and
+    `sail-audit` was skipped because `binFile` is neither x86-64 ELF64 nor ARM64 Mach-O and
     pointing to `LAKE_SECRET_AUDIT=strict` for CI;
   * `SecretAudit.strict`: fails closed, removes `binFile`, clears its file hash, and errors out. -/
 public def auditSecretBinary
@@ -1285,7 +1304,7 @@ public def auditSecretBinary
         clearFileHash binFile
         error s!"invalid LAKE_SECRET_AUDIT='{raw}': expected 'default' ('auto'/'warn') or 'strict'"
   addPureTrace policy.toString "LAKE_SECRET_AUDIT"
-  if (← isElf64X86Binary binFile) then
+  if (← isElf64X86Binary binFile) || (← isMachO64Arm64Binary binFile) then
     let bincheck := (← getLeanInstall).leanBinCheck
     unless (← bincheck.pathExists) do
       removeFileIfExists binFile
@@ -1317,11 +1336,11 @@ public def auditSecretBinary
   else
     match policy with
     | .default =>
-      logWarning s!"@[secret] post-link sail-audit was skipped because '{binFile}' is not x86-64 ELF64 (ARM64/Mach-O TODO); set LAKE_SECRET_AUDIT=strict (or secretAudit = \"strict\" in lakefile.toml) in CI to fail closed"
+      logWarning s!"@[secret] post-link sail-audit was skipped because '{binFile}' is neither x86-64 ELF64 nor ARM64 Mach-O; set LAKE_SECRET_AUDIT=strict (or secretAudit = \"strict\" in lakefile.toml) in CI to fail closed"
     | .strict =>
       removeFileIfExists binFile
       clearFileHash binFile
-      error s!"@[secret] post-link sail-audit failed closed (LAKE_SECRET_AUDIT=strict / secretAudit = \"strict\"): '{binFile}' is not an x86-64 ELF64 binary"
+      error s!"@[secret] post-link sail-audit failed closed (LAKE_SECRET_AUDIT=strict / secretAudit = \"strict\"): '{binFile}' is neither an x86-64 ELF64 nor an ARM64 Mach-O binary"
 
 @[inline] public def auditSecretBinaryIfElfX86 (binFile : FilePath) (manifestFile : FilePath) : JobM Unit :=
   auditSecretBinary binFile manifestFile .default

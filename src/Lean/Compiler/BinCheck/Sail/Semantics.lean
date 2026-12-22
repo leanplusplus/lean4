@@ -67,11 +67,15 @@ structure Program where
   allocAddrs : BitVec 64 → Bool := fun _ => false
   /-- True for verified external `@[secret]` tail-call targets (excluding self-entry loops). -/
   secretCalleeAddrs : BitVec 64 → Bool := fun _ => false
+  /-- True for verified external `@[secret]` callees returning a heap-object pointer (`%rax`). -/
+  secretObjRetAddrs : BitVec 64 → Bool := fun _ => false
 
-/-- Concrete semantics of external calls (`malloc` and arbitrary unknown callees). -/
+/-- Concrete semantics of external calls (`malloc`, verified object-pointer-returning callees,
+    and arbitrary unknown callees). -/
 structure ExtCallModel where
-  onAlloc : BitVec 64 → ConcState → ConcState
-  onCall  : BitVec 64 → ConcState → ConcState
+  onAlloc         : BitVec 64 → ConcState → ConcState
+  onCall          : BitVec 64 → ConcState → ConcState
+  onSecretObjCall : BitVec 64 → ConcState → ConcState := onCall
 
 /-! ## Bitvector Register, Flag, and Little-Endian Memory Primitives -/
 
@@ -628,6 +632,9 @@ def stepConc (prog : Program) (ext : ExtCallModel) (st : ConcState) :
         | none =>
           if prog.allocAddrs target then
             let st' := ext.onAlloc target st
+            some (mkEv (callTarget := some target), { st' with pc := npc, halted := false })
+          else if prog.secretObjRetAddrs target then
+            let st' := ext.onSecretObjCall target st
             some (mkEv (callTarget := some target), { st' with pc := npc, halted := false })
           else
             let st' := ext.onCall target st

@@ -119,6 +119,7 @@ public inductive SecretWipeInfo where
 /-- Pointer-passed secret object argument in `.secret.json` (compatible with `lean-bincheck`). -/
 public structure SecretObjShape where
   reg : String
+  ptrFields : Nat := 0
   deriving Inhabited, BEq, Repr
 
 /-- Per-symbol audit contract emitted to `.secret.json` (x86-64 System V ABI `arg0..arg5`). -/
@@ -129,6 +130,7 @@ public structure SecretSymbolSpec where
   objShapes : Array SecretObjShape := #[]
   expectWipeBytes : Nat := 0
   expectStackWipeBytes : Nat := 0
+  retIsObjPtr : Bool := false
   tier : String := "fast"
   expectClean : Bool := true
   deriving Inhabited, BEq, Repr
@@ -140,20 +142,24 @@ public structure SecretManifest where
   deriving Inhabited, BEq, Repr
 
 def SecretObjShape.toJson (o : SecretObjShape) : Json :=
-  Json.mkObj [("reg", Json.str o.reg)]
+  let ptrEntry : List (String × Json) :=
+    if o.ptrFields > 0 then [("ptrFields", Json.num o.ptrFields)] else []
+  Json.mkObj ([("reg", Json.str o.reg)] ++ ptrEntry)
 
 def SecretSymbolSpec.toJson (s : SecretSymbolSpec) : Json :=
   let stackFields : List (String × Json) :=
     if s.expectStackWipeBytes > 0 then
       [("expectStackWipeBytes", Json.num s.expectStackWipeBytes)]
     else []
+  let retObjFields : List (String × Json) :=
+    if s.retIsObjPtr then [("retIsObjPtr", Json.bool true)] else []
   Json.mkObj ([
     ("symbol", Json.str s.symbol),
     ("secretRegs", Json.arr (s.secretRegs.map Json.str)),
     ("pubRegs", Json.arr (s.pubRegs.map Json.str)),
     ("objShapes", Json.arr (s.objShapes.map SecretObjShape.toJson)),
     ("expectWipeBytes", Json.num s.expectWipeBytes)
-  ] ++ stackFields ++ [
+  ] ++ stackFields ++ retObjFields ++ [
     ("tier", Json.str s.tier),
     ("expectClean", Json.bool s.expectClean)
   ])
@@ -270,6 +276,10 @@ structure Context where
   Optional `.stackLocal` drop and scope-exit epilogue hooks.
   -/
   stackHooks : StackEmitHooks := {}
+  /--
+  Emit a per-function x86-64 epilogue stack-frame wipe before every `return` in `@[secret]` functions.
+  -/
+  wipeSecretFrame : Bool := false
 
 structure State where
   buf : String := ""
@@ -280,6 +290,7 @@ structure State where
   secretWipeHelperDecls : String := ""
   secretWipeHelperDefs : String := ""
   secretManifestSymbols : Array SecretSymbolSpec := #[]
+  usedSecretFrameWipe : Bool := false
 
 abbrev EmitM := ReaderT Context StateRefT State CompilerM
 
@@ -949,22 +960,29 @@ where
     else if isClosedTermName env decl.name then
       emitFnDeclClosed decl cppBaseName
     else
-      emitFnDeclStandard decl.toSignature isExternal
+      let emitSecretNoInline :=
+        !isExternal && !decl.params.isEmpty &&
+        (match decl.value with | .code _ => true | .extern .. => false) &&
+        (isSecretFnForCodegen env decl.name ||
+          (!isBoxedName decl.name && (Secret.getSecretScrubBytes? env decl.name).isSome))
+      emitFnDeclStandard decl.toSignature isExternal emitSecretNoInline
 
   emitFnDeclClosed (decl : Decl .impure) (cppBaseName : String) : EmitM Unit := do
     emitLn s!"static lean_once_cell_t {toOnceTokenName cppBaseName} = LEAN_ONCE_CELL_INITIALIZER;"
     emitLn s!"static {decl.type.toCType} {cppBaseName};"
 
-  emitFnDeclStandard (sig : Signature .impure) (isExternal : Bool) : EmitM Unit := do
+  emitFnDeclStandard (sig : Signature .impure) (isExternal : Bool) (emitSecretNoInline : Bool := false) : EmitM Unit := do
     let env ← getEnv
     let cppBaseName ← toCName sig.name
-    emitFnDeclAux sig cppBaseName isExternal
+    emitFnDeclAux sig cppBaseName isExternal emitSecretNoInline
 
-  emitFnDeclAux (sig : Signature .impure) (cppBaseName : String) (isExternal : Bool) :
-      EmitM Unit := do
+  emitFnDeclAux (sig : Signature .impure) (cppBaseName : String) (isExternal : Bool)
+      (emitSecretNoInline : Bool := false) : EmitM Unit := do
     let ps := sig.params
     let env ← getEnv
 
+    if emitSecretNoInline then
+      emit "LEAN_SECRET_NO_SSP_ATTR "
     if ps.isEmpty then
       if isExternal then
         emit "extern "
@@ -1566,6 +1584,12 @@ where
         for gen in gens do
           if let some stmt := gen env ctx.currFn sl.ctorInfo ptrExpr storageExpr then
             emitLn stmt
+    if ctx.wipeSecretFrame then
+      let ty ← getType fvarId
+      if ty.isVoid then
+        emitLn "LEAN_SECRET_WIPE_FRAME_VOID();"
+      else if ty != ImpureType.float && ty != ImpureType.float32 then
+        emit "LEAN_SECRET_WIPE_FRAME("; emit fvarId; emitLn ");"
     emit "return "; emit fvarId; emitLn ";"
 
   emitJmp (fvarId : FVarId) (args : Array (Arg .impure)) : EmitM Unit := do
@@ -1789,6 +1813,62 @@ where
 def secretStackPayloadBytes64 (info : CtorInfo) : Nat :=
   8 * (info.size + info.usize) + info.ssize
 
+/-- True iff `ty` is guaranteed to be represented at runtime as a heap-allocated object pointer
+    (NEVER a tagged scalar such as `Nat`, `Int`, `Option`, `Except`, `Bool`, `Unit`, or any
+    multi-constructor inductive). -/
+def isGuaranteedHeapPtrType (env : Environment) (ty : Expr) (fuel : Nat := 8) : CoreM Bool := do
+  match fuel with
+  | 0 => return false
+  | fuel' + 1 =>
+    let ty := ty.consumeMData
+    let .const n _ := ty.getAppFn.consumeMData | return false
+    if Secret.isSecretTypeOrBuf env n && !Secret.isSecretType env n then
+      return true
+    let some (.inductInfo iv) := env.find? n | return false
+    match iv.ctors with
+    | [ctorName] =>
+      if let some triv ← hasTrivialStructure? n then
+        let some (.ctorInfo cv) := env.find? triv.ctorName | return false
+        let args := ty.getAppArgs
+        let mut cur := cv.type
+        for pIdx in 0...triv.numParams do
+          let .forallE _ _ body _ := cur | return false
+          cur := body.instantiate1 (args.getD pIdx erasedExpr)
+        for _ in 0...triv.fieldIdx do
+          let .forallE _ _ body _ := cur | return false
+          cur := body.instantiate1 erasedExpr
+        let .forallE _ fieldTy _ _ := cur | return false
+        return ← isGuaranteedHeapPtrType env fieldTy fuel'
+      if let some layout ← (try some <$> getCtorLayout ctorName catch _ => pure none) then
+        return layout.ctorInfo.isRef &&
+          (layout.ctorInfo.size > 0 || layout.ctorInfo.usize > 0 || layout.ctorInfo.ssize > 0)
+      return false
+    | _ => return false
+
+/-- Number of leading 64-bit object-pointer fields (`lean_ctor_object.m_objs[]`) in a single-ctor
+    `@[secret]` struct/inductive type (e.g., `SecretLadder` has 19 object-pointer fields, while
+    pure-scalar `SecretFe` has 0). Only returns `> 0` when EVERY `m_objs` field is a guaranteed
+    heap-pointer-only type (never a tagged scalar like `Nat`/`Int`/`Option`/multi-ctor inductive),
+    so `sail-audit` never treats tagged-scalar bits as a public pointer. -/
+def secretObjPtrFieldCount (env : Environment) (monoType? : Option Expr) : CoreM Nat := do
+  let some mt := monoType? | return 0
+  let mt := mt.consumeMData
+  let .const n _ := mt.getAppFn.consumeMData | return 0
+  let some resolved ← resolveSecretInductive? env n | return 0
+  let some (.inductInfo iv) := env.find? resolved | return 0
+  match iv.ctors with
+  | [ctorName] =>
+    if let some layout ← (try some <$> getCtorLayout ctorName catch _ => pure none) then
+      if layout.ctorInfo.isRef && layout.ctorInfo.size > 0 then
+        let typeArgs := if resolved == n then mt.getAppArgs else #[]
+        for objIdx in 0...layout.ctorInfo.size do
+          let some fieldTy ← oprojMonoTypeForCtor? env ctorName typeArgs objIdx | return 0
+          unless ← isGuaranteedHeapPtrType env fieldTy do
+            return 0
+        return layout.ctorInfo.size
+    return 0
+  | _ => return 0
+
 /-- Build `.secret.json` symbol specs for a `@[secret]` declaration using x86-64 System V ABI
 register mapping (`arg0..arg5` for integer/pointer parameters, `xmm0..xmm7` for float parameters). -/
 def buildSecretManifestSpecs (decl : Decl .impure) (baseName : String)
@@ -1822,21 +1902,24 @@ def buildSecretManifestSpecs (decl : Decl .impure) (baseName : String)
         gpIdx := gpIdx + 1
         pure r
     let some reg := reg? | continue
+    let monoTy? := (monoParams?.bind (·[i]?)).map (·.type)
     let isSecretHeapObj :=
       wipeMap.contains p.fvarId ||
-      (monoParams?.bind (·[i]?)).any fun mp =>
-        match mp.type.consumeMData.getAppFn.consumeMData with
+      monoTy?.any fun mt =>
+        match mt.consumeMData.getAppFn.consumeMData with
         | .const n _ => Secret.isSecretTypeOrBuf env n
         | _ => false
     let isPub := p.type.isErased || (paramPub?.bind (·[i]?)).getD false
     if isSecretHeapObj && p.type.isPossibleRef then
-      objShapes := objShapes.push { reg }
+      let ptrFields ← secretObjPtrFieldCount env monoTy?
+      objShapes := objShapes.push { reg, ptrFields }
       if !p.borrow && wipeMap.contains p.fvarId then
         trackedObjParams := trackedObjParams.insert p.fvarId
     else if isPub then
       pubRegs := pubRegs.push reg
     else if p.type.isPossibleRef then
-      objShapes := objShapes.push { reg }
+      let ptrFields ← secretObjPtrFieldCount env monoTy?
+      objShapes := objShapes.push { reg, ptrFields }
       if !p.borrow && wipeMap.contains p.fvarId then
         trackedObjParams := trackedObjParams.insert p.fvarId
     else
@@ -1850,13 +1933,23 @@ def buildSecretManifestSpecs (decl : Decl .impure) (baseName : String)
       acc + secretStackPayloadBytes64 sl.ctorInfo
     else
       acc
+  let retIsObjPtr ← do
+    if decl.type.isPossibleRef && !decl.type.isErased then
+      let monoRetTy? ← match ← getMonoDecl? decl.name with
+        | some md => pure (some (monoResultForArity md.type md.params.size))
+        | none    => pure ((monoTypeExt.find? env decl.name).map (·.getForallBody))
+      match monoRetTy? with
+      | some rty => isGuaranteedHeapPtrType env rty
+      | none     => pure false
+    else
+      pure false
   if scrubBytes?.isSome then
     return #[
-      { symbol := baseName ++ "___secret_body", secretRegs, pubRegs, objShapes, expectWipeBytes, expectStackWipeBytes },
-      { symbol := baseName, secretRegs, pubRegs, objShapes, expectWipeBytes := 0, expectStackWipeBytes := 0 }
+      { symbol := baseName ++ "___secret_body", secretRegs, pubRegs, objShapes, expectWipeBytes, expectStackWipeBytes, retIsObjPtr },
+      { symbol := baseName, secretRegs, pubRegs, objShapes, expectWipeBytes := 0, expectStackWipeBytes := 0, retIsObjPtr }
     ]
   else
-    return #[{ symbol := baseName, secretRegs, pubRegs, objShapes, expectWipeBytes, expectStackWipeBytes }]
+    return #[{ symbol := baseName, secretRegs, pubRegs, objShapes, expectWipeBytes, expectStackWipeBytes, retIsObjPtr }]
 
 def emitDecl (decl : Decl .impure) : EmitM Unit := do
   let env ← getEnv
@@ -1897,6 +1990,9 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
           let p := psNoVoid[i]
           emit p.type.toCType; emit " "; emit p.binderName
       emit ")"
+    let doFrameWipe := (isSecret || scrubBytes?.isSome) && !ps.isEmpty
+    if doFrameWipe then
+      modify fun s => { s with usedSecretFrameWipe := true }
     let emitBody : EmitM Unit := do
       let code ← if isSecret || scrubBytes?.isSome then hoistScalarCtorAllocs code else pure code
       let stackLocalOrder := collectStackLocals code
@@ -1920,17 +2016,18 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
             secretWipeMap := wipeMap
             stackLocals
             stackLocalOrder
+            wipeSecretFrame := doFrameWipe
         }) do
           emitCode code
 
     if let some scrubBytes := scrubBytes? then
       let bodyName := baseName ++ "___secret_body"
-      emit "static __attribute__((noinline)) LEAN_SECRET_FN_ATTR "
+      emit "static LEAN_SECRET_FN_ATTR LEAN_SECRET_NO_SSP_ATTR "
       emit decl.type.toCType; emit " "; emit bodyName
       emitParamList
       emitBody
 
-      emit "LEAN_SECRET_FN_ATTR LEAN_EXPORT "
+      emit "LEAN_SECRET_FN_ATTR LEAN_SECRET_NO_SSP_ATTR LEAN_EXPORT "
       emit decl.type.toCType; emit " "; emit baseName
       emitParamList
       withEmitBlock do
@@ -1940,10 +2037,14 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
           emit psNoVoid[i].binderName
         emitLn ");"
         emitCApp1 "lean_scrub_stack" scrubBytes; emitLn ";"
+        if decl.type != ImpureType.float && decl.type != ImpureType.float32 then
+          emitLn "LEAN_SECRET_WIPE_FRAME(_res);"
         emitLn "return _res;"
     else
       if isSecret then
         emit "LEAN_SECRET_FN_ATTR "
+        if doFrameWipe then
+          emit "LEAN_SECRET_NO_SSP_ATTR "
       if ps.isEmpty then
         emit "static "
       else
@@ -2160,15 +2261,76 @@ def emitFileFooter : EmitM Unit :=
    "#endif"
   ]
 
+def secretFrameWipeMacros : String :=
+  "#ifndef LEAN_SECRET_WIPE_FRAME\n" ++
+  "#if defined(__has_attribute)\n" ++
+  "#  if __has_attribute(no_stack_protector)\n" ++
+  "#    define LEAN_SECRET_NO_SSP_ATTR __attribute__((noinline, no_stack_protector))\n" ++
+  "#  elif __has_attribute(noinline)\n" ++
+  "#    define LEAN_SECRET_NO_SSP_ATTR __attribute__((noinline))\n" ++
+  "#  else\n" ++
+  "#    define LEAN_SECRET_NO_SSP_ATTR\n" ++
+  "#  endif\n" ++
+  "#elif defined(__clang__) || defined(__GNUC__)\n" ++
+  "#  define LEAN_SECRET_NO_SSP_ATTR __attribute__((noinline))\n" ++
+  "#else\n" ++
+  "#  define LEAN_SECRET_NO_SSP_ATTR\n" ++
+  "#endif\n" ++
+  "#if defined(__x86_64__) && !defined(_WIN32) && (defined(__clang__) || defined(__GNUC__))\n" ++
+  "#define LEAN_SECRET_WIPE_FRAME(res) do { \\\n" ++
+  "    void *_lean_fp = __builtin_frame_address(0); \\\n" ++
+  "    __asm__ __volatile__( \\\n" ++
+  "        \"leaq -40(%1), %%rcx\\n\\t\" \\\n" ++
+  "        \"subq $128, %%rsp\\n\\t\" \\\n" ++
+  "        \"movq %%rsp, %%rdi\\n\\t\" \\\n" ++
+  "        \"xorl %%eax, %%eax\\n\\t\" \\\n" ++
+  "        \"1:\\n\\t\" \\\n" ++
+  "        \"movq %%rax, (%%rdi)\\n\\t\" \\\n" ++
+  "        \"addq $8, %%rdi\\n\\t\" \\\n" ++
+  "        \"cmpq %%rcx, %%rdi\\n\\t\" \\\n" ++
+  "        \"jne 1b\\n\\t\" \\\n" ++
+  "        \"addq $128, %%rsp\\n\\t\" \\\n" ++
+  "        : \"+r\"(res) \\\n" ++
+  "        : \"r\"(_lean_fp) \\\n" ++
+  "        : \"rax\", \"rcx\", \"rdi\", \"rbx\", \"r12\", \"r13\", \"r14\", \"r15\", \"cc\", \"memory\" \\\n" ++
+  "    ); \\\n" ++
+  "} while (0)\n" ++
+  "#define LEAN_SECRET_WIPE_FRAME_VOID() do { \\\n" ++
+  "    void *_lean_fp = __builtin_frame_address(0); \\\n" ++
+  "    __asm__ __volatile__( \\\n" ++
+  "        \"leaq -40(%0), %%rcx\\n\\t\" \\\n" ++
+  "        \"subq $128, %%rsp\\n\\t\" \\\n" ++
+  "        \"movq %%rsp, %%rdi\\n\\t\" \\\n" ++
+  "        \"xorl %%eax, %%eax\\n\\t\" \\\n" ++
+  "        \"1:\\n\\t\" \\\n" ++
+  "        \"movq %%rax, (%%rdi)\\n\\t\" \\\n" ++
+  "        \"addq $8, %%rdi\\n\\t\" \\\n" ++
+  "        \"cmpq %%rcx, %%rdi\\n\\t\" \\\n" ++
+  "        \"jne 1b\\n\\t\" \\\n" ++
+  "        \"addq $128, %%rsp\\n\\t\" \\\n" ++
+  "        : \\\n" ++
+  "        : \"r\"(_lean_fp) \\\n" ++
+  "        : \"rax\", \"rcx\", \"rdi\", \"rbx\", \"r12\", \"r13\", \"r14\", \"r15\", \"cc\", \"memory\" \\\n" ++
+  "    ); \\\n" ++
+  "} while (0)\n" ++
+  "#else\n" ++
+  "#define LEAN_SECRET_WIPE_FRAME(res) ((void)(res))\n" ++
+  "#define LEAN_SECRET_WIPE_FRAME_VOID() ((void)0)\n" ++
+  "#endif\n" ++
+  "#endif\n"
+
 def main : EmitM Unit := do
   emitFileHeader
+  let afterHeader := (← get).buf
+  modify fun s => { s with buf := "" }
   emitFnDecls
-  let beforeFns := (← get).buf
+  let declsBuf := (← get).buf
   modify fun s => { s with buf := "" }
   emitFns
   let st ← get
   let fnsBuf := st.buf
-  modify fun s => { s with buf := beforeFns ++ st.secretWipeHelperDecls ++ st.secretWipeHelperDefs ++ fnsBuf }
+  let frameWipePrefix := if st.usedSecretFrameWipe then secretFrameWipeMacros else ""
+  modify fun s => { s with buf := afterHeader ++ frameWipePrefix ++ declsBuf ++ st.secretWipeHelperDecls ++ st.secretWipeHelperDefs ++ fnsBuf }
   if (← getEnv).header.isModule then
     emitInitFn (phases := .runtime)
     emitInitFn (phases := .comptime)

@@ -88,7 +88,24 @@ def StepRegionSafe (L : MemoryLayout) (abs : AbsState) (di : DecodedInsn) (s₁ 
         L.isGlobal (evalMemAddr s₂.regs npc ma + BitVec.ofNat 64 i)
     | .unknown => True
   match di.insn with
-  | .movLoad w _ ma | .movStore w ma _ | .movStoreImm w ma _
+  | .movStore w ma _ =>
+    checkMa ma w ∧
+    (match abs.stackWipe with
+     | some sw =>
+       if w == .w64 && !sw.stepDone &&
+          ma == { base := some sw.ptrReg, index := none, scale := 1, disp := 0, ripRel := false } then
+         ∀ curOff, s₁.regs sw.ptrReg = L.sp0 + BitVec.ofInt 64 curOff →
+           ∀ i, i < 8 → L.inStackOff (curOff + Int.ofNat i)
+       else True
+     | none => True)
+  | .aluRI op w dst imm =>
+    match abs.stackWipe with
+    | some sw =>
+      if op == .add && w == .w64 && imm == 8#64 && sw.ptrReg == dst && sw.stepDone then
+        ∀ curOff, s₁.regs sw.ptrReg = L.sp0 + BitVec.ofInt 64 curOff → L.inStackOff (curOff + 8)
+      else True
+    | none => True
+  | .movLoad w _ ma | .movStoreImm w ma _
   | .aluRM _ w _ ma | .aluMR _ w ma _ | .aluMI _ w ma _
   | .unaryM _ w ma
   | .cmpRM w _ ma | .cmpMR w ma _ | .cmpMI w ma _ | .testMR w ma _ | .testMI w ma _
@@ -114,10 +131,14 @@ def isCalleeSaved : X86Reg → Bool
   | .rbx | .rsp | .rbp | .r12 | .r13 | .r14 | .r15 => true
   | _ => false
 
-/-- Minimal System V x86-64 ABI contract for external callees (`malloc` and unknown functions):
-    - Both preserve callee-saved registers (`rbx, rsp, rbp, r12..r15`).
-    - Both preserve equality of non-heap memory when called from states with equal non-heap memory.
-    - Allowlisted allocators (`onAlloc`), given equal size in `rdi`, return equal pointers in `rax`. -/
+/-- Minimal System V x86-64 ABI contract for external callees (`malloc`, verified object-pointer-returning
+    `@[secret]` callees, and arbitrary unknown functions):
+    - All preserve callee-saved registers (`rbx, rsp, rbp, r12..r15`).
+    - All preserve equality of non-heap memory when called from states with equal non-heap memory.
+    - Allowlisted allocators (`onAlloc`), given equal size in `rdi`, return equal pointers in `rax`
+      and preserve existing public heap object-pointer slots.
+    - Verified `@[secret]` callees returning heap-object pointers (`onSecretObjCall`) return equal
+      pointers in `rax` and preserve public heap object-pointer slots. -/
 structure ExtCallSound (L : MemoryLayout) (ext : ExtCallModel) : Prop where
   allocCalleeSaved : ∀ target s r, isCalleeSaved r = true → (ext.onAlloc target s).regs r = s.regs r
   allocRetEq : ∀ target s₁ s₂,
@@ -127,6 +148,20 @@ structure ExtCallSound (L : MemoryLayout) (ext : ExtCallModel) : Prop where
     s₁.regs .rdi = s₂.regs .rdi →
     ∀ a, ¬ L.isAnyHeapAddr a → s₁.mem a = s₂.mem a →
       (ext.onAlloc target s₁).mem a = (ext.onAlloc target s₂).mem a
+  allocObjPtrEq : ∀ target s₁ s₂,
+    s₁.regs .rdi = s₂.regs .rdi →
+    ∀ a, s₁.mem a = s₂.mem a →
+      (ext.onAlloc target s₁).mem a = (ext.onAlloc target s₂).mem a
+  secretObjCalleeSaved : ∀ target s r, isCalleeSaved r = true → (ext.onSecretObjCall target s).regs r = s.regs r
+  secretObjRetEq : ∀ target s₁ s₂,
+    (ext.onSecretObjCall target s₁).regs .rax = (ext.onSecretObjCall target s₂).regs .rax
+  secretObjMemEq : ∀ target (secAddrs : BitVec 64 → Prop) s₁ s₂,
+    (∀ a, ¬ secAddrs a → ¬ L.isAnyHeapAddr a → s₁.mem a = s₂.mem a) →
+    ∀ a, ¬ secAddrs a → ¬ L.isAnyHeapAddr a →
+      (ext.onSecretObjCall target s₁).mem a = (ext.onSecretObjCall target s₂).mem a
+  secretObjPtrEq : ∀ target s₁ s₂,
+    ∀ a, s₁.mem a = s₂.mem a →
+      (ext.onSecretObjCall target s₁).mem a = (ext.onSecretObjCall target s₂).mem a
   callCalleeSaved : ∀ target s r, isCalleeSaved r = true → (ext.onCall target s).regs r = s.regs r
   callMemEq : ∀ target s₁ s₂,
     (∀ a, ¬ L.isAnyHeapAddr a → s₁.mem a = s₂.mem a) →
@@ -134,6 +169,9 @@ structure ExtCallSound (L : MemoryLayout) (ext : ExtCallModel) : Prop where
   secretCallMemEq : ∀ target (secAddrs : BitVec 64 → Prop) s₁ s₂,
     (∀ a, ¬ secAddrs a → ¬ L.isAnyHeapAddr a → s₁.mem a = s₂.mem a) →
     ∀ a, ¬ secAddrs a → ¬ L.isAnyHeapAddr a →
+      (ext.onCall target s₁).mem a = (ext.onCall target s₂).mem a
+  secretCallObjPtrEq : ∀ target s₁ s₂,
+    ∀ a, s₁.mem a = s₂.mem a →
       (ext.onCall target s₁).mem a = (ext.onCall target s₂).mem a
 
 /-! ## Section 2: Relational Concretization (`RelCompat`) & Initial Low-Equivalence -/
@@ -152,48 +190,77 @@ def ptrCompat (L : MemoryLayout) (p : PtrOrigin) (v₁ v₂ : BitVec 64) : Prop 
   | .globalPtr => v₁ = v₂
   | .unknown => True
 
+/-- Concrete invariant for an active scalar stack-frame zeroing loop `sw`. -/
+def stackWipeCompat (L : MemoryLayout) (sw : StackWipeState) (s₁ s₂ : ConcState) : Prop :=
+  ∃ k : Nat,
+    let curOff : Int := sw.startOff + Int.ofNat (8 * k)
+    s₁.regs sw.ptrReg = L.sp0 + BitVec.ofInt 64 curOff ∧
+    s₂.regs sw.ptrReg = L.sp0 + BitVec.ofInt 64 curOff ∧
+    L.inStackOff curOff ∧
+    (∀ o : Int, sw.startOff ≤ o → o < curOff + (if sw.stepDone then 8 else 0) →
+      L.inStackOff o ∧
+      s₁.mem (L.sp0 + BitVec.ofInt 64 o) = 0#8 ∧
+      s₂.mem (L.sp0 + BitVec.ofInt 64 o) = 0#8) ∧
+    (∀ endOff, sw.cmpEndOff = some endOff →
+      s₁.flags.zf = (s₁.regs sw.ptrReg == L.sp0 + BitVec.ofInt 64 endOff) ∧
+      s₂.flags.zf = (s₂.regs sw.ptrReg == L.sp0 + BitVec.ofInt 64 endOff))
+
 /-- Relational concretization `γ(abs)`: two concrete machine states `s₁, s₂` are
     consistent with abstract state `abs` under memory layout `L`. -/
 structure RelCompat (L : MemoryLayout) (abs : AbsState) (s₁ s₂ : ConcState) : Prop where
-  pcEq        : s₁.pc = s₂.pc
-  haltedEq    : s₁.halted = s₂.halted
-  regEq       : ∀ r, abs.regTaint r = .pub → s₁.regs r = s₂.regs r
-  regPtrOk    : ∀ r, ptrCompat L (abs.regPtr r) (s₁.regs r) (s₂.regs r)
-  regZeroOk   : ∀ r, abs.regZero r = true → s₁.regs r = 0#64 ∧ s₂.regs r = 0#64
-  flagsEq     : abs.flagsTaint = .pub → s₁.flags = s₂.flags
-  memLowEq    : ∀ a, ¬ addrInSecStack L.sp0 abs a → ¬ L.isAnyHeapAddr a → s₁.mem a = s₂.mem a
-  heapWipedOk  : ∀ id off, (id, off) ∈ abs.wipedHeapBytes →
+  pcEq          : s₁.pc = s₂.pc
+  haltedEq      : s₁.halted = s₂.halted
+  regEq         : ∀ r, abs.regTaint r = .pub → s₁.regs r = s₂.regs r
+  regPtrOk      : ∀ r, ptrCompat L (abs.regPtr r) (s₁.regs r) (s₂.regs r)
+  regZeroOk     : ∀ r, abs.regZero r = true → s₁.regs r = 0#64 ∧ s₂.regs r = 0#64
+  flagsEq       : abs.flagsTaint = .pub → s₁.flags = s₂.flags
+  cfEq          : abs.cfTaint = .pub → s₁.flags.cf = s₂.flags.cf
+  memLowEq      : ∀ a, ¬ addrInSecStack L.sp0 abs a → ¬ L.isAnyHeapAddr a → s₁.mem a = s₂.mem a
+  heapWipedOk   : ∀ id off, (id, off) ∈ abs.wipedHeapBytes →
     L.isHeapAddr id (L.heapBase id + BitVec.ofInt 64 off) ∧
     s₁.mem (L.heapBase id + BitVec.ofInt 64 off) = 0#8 ∧
     s₂.mem (L.heapBase id + BitVec.ofInt 64 off) = 0#8
-  stackWipedOk : ∀ off, off ∈ abs.wipedStackBytes →
+  stackWipedOk  : ∀ off, off ∈ abs.wipedStackBytes →
     L.inStackOff off ∧
     s₁.mem (L.sp0 + BitVec.ofInt 64 off) = 0#8 ∧
     s₂.mem (L.sp0 + BitVec.ofInt 64 off) = 0#8
-  stackPtrsOk : ∀ off p, (off, p) ∈ abs.stackPtrs →
+  stackPtrsOk   : ∀ off p, (off, p) ∈ abs.stackPtrs →
     (∀ i, i < 8 → L.inStackOff (off + Int.ofNat i)) ∧
     ptrCompat L p (readMemLE s₁.mem (L.sp0 + BitVec.ofInt 64 off) .w64)
                   (readMemLE s₂.mem (L.sp0 + BitVec.ofInt 64 off) .w64)
+  objPtrSlotsOk : ∀ id off, (id, off) ∈ abs.objPtrSlots →
+    ∀ i, i < 8 →
+      L.isHeapAddr id (L.heapBase id + BitVec.ofInt 64 (off + Int.ofNat i)) ∧
+      s₁.mem (L.heapBase id + BitVec.ofInt 64 (off + Int.ofNat i)) =
+      s₂.mem (L.heapBase id + BitVec.ofInt 64 (off + Int.ofNat i))
+  stackWipeOk   : ∀ sw, abs.stackWipe = some sw → stackWipeCompat L sw s₁ s₂
 
 /-- Initial low-equivalence of two concrete states at function entry `cfg.entryPc`:
     - Equal entry PC, `halted = false`, `%rsp = L.sp0`, equal flags;
     - Secret heap object pointer registers hold their respective `L.heapBase id` in both runs;
+    - Leading `ptrFields` 8-byte object-pointer slots (`m_objs[]`) in container objects agree;
     - Every non-secret register is equal across both runs;
     - All memory outside the secret heap objects (entire stack frame + globals) is equal;
-    - Secret register values and secret heap object contents may differ ARBITRARILY! -/
+    - Secret register values and secret scalar heap contents may differ ARBITRARILY! -/
 structure InitialLowEquiv (cfg : SailAuditConfig) (L : MemoryLayout) (s₁ s₂ : ConcState) : Prop where
-  pc1      : s₁.pc = cfg.entryPc
-  pc2      : s₂.pc = cfg.entryPc
-  halted1  : s₁.halted = false
-  halted2  : s₂.halted = false
-  sp1      : s₁.regs .rsp = L.sp0
-  sp2      : s₂.regs .rsp = L.sp0
-  flagsEq  : s₁.flags = s₂.flags
-  objRegs  : ∀ (i : Nat) (r : X86Reg),
+  pc1           : s₁.pc = cfg.entryPc
+  pc2           : s₂.pc = cfg.entryPc
+  halted1       : s₁.halted = false
+  halted2       : s₂.halted = false
+  sp1           : s₁.regs .rsp = L.sp0
+  sp2           : s₂.regs .rsp = L.sp0
+  flagsEq       : s₁.flags = s₂.flags
+  objRegs       : ∀ (i : Nat) (r : X86Reg),
     cfg.secretObjRegs[i]? = some r →
     s₁.regs r = L.heapBase i ∧ s₂.regs r = L.heapBase i
-  pubRegEq : ∀ r, ¬ (r ∈ cfg.secretRegs) → s₁.regs r = s₂.regs r
-  memEq    : ∀ a, ¬ L.isAnyHeapAddr a → s₁.mem a = s₂.mem a
+  objPtrSlotsEq : ∀ (i : Nat) (off : Int),
+    (i, off) ∈ initObjPtrSlots cfg.secretObjPtrFields →
+    ∀ b, b < 8 →
+      L.isHeapAddr i (L.heapBase i + BitVec.ofInt 64 (off + Int.ofNat b)) ∧
+      s₁.mem (L.heapBase i + BitVec.ofInt 64 (off + Int.ofNat b)) =
+      s₂.mem (L.heapBase i + BitVec.ofInt 64 (off + Int.ofNat b))
+  pubRegEq      : ∀ r, ¬ (r ∈ cfg.secretRegs) → s₁.regs r = s₂.regs r
+  memEq         : ∀ a, ¬ L.isAnyHeapAddr a → s₁.mem a = s₂.mem a
 
 /-! ## Section 3: Algebraic, List, Register, and Memory Helper Lemmas -/
 
@@ -745,17 +812,45 @@ theorem init_relCompat (cfg : SailAuditConfig) (L : MemoryLayout) (s₁ s₂ : C
         simp [ptrCompat, h1, h2]
   regZeroOk := by intro r h; simp [initAbsState] at h
   flagsEq := by intro _; exact hInit.flagsEq
+  cfEq := by intro _; exact congrArg RFlags.cf hInit.flagsEq
   memLowEq := by intro a _ hNotHeap; exact hInit.memEq a hNotHeap
   heapWipedOk := by intro id off h; simp [initAbsState] at h
   stackWipedOk := by intro off h; simp [initAbsState] at h
   stackPtrsOk := by intro off p h; simp [initAbsState] at h
+  objPtrSlotsOk := fun id off hmem b hb => hInit.objPtrSlotsEq id off hmem b hb
+  stackWipeOk := by intro sw h; simp [initAbsState] at h
+
+private theorem stackWipeCompat_le {L : MemoryLayout} {s₁ s₂ : ConcState}
+    {sw1 sw2 : Option StackWipeState}
+    (hle : StackWipeState.le sw1 sw2 = true)
+    (h1 : ∀ sw, sw1 = some sw → stackWipeCompat L sw s₁ s₂) :
+    ∀ sw, sw2 = some sw → stackWipeCompat L sw s₁ s₂ := by
+  intro sw hsw2
+  subst hsw2
+  cases sw1 with
+  | none => simp [StackWipeState.le] at hle
+  | some a =>
+    simp only [StackWipeState.le, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hle
+    rcases hle with ⟨⟨⟨hReg, hStart⟩, hStep⟩, hCmp⟩
+    have ha := h1 a rfl
+    rcases ha with ⟨k, hR1, hR2, hIn, hMem, hZf⟩
+    refine ⟨k, ?_, ?_, ?_, ?_, ?_⟩
+    · rw [← hReg, ← hStart]; exact hR1
+    · rw [← hReg, ← hStart]; exact hR2
+    · rw [← hStart]; exact hIn
+    · rw [← hStart, ← hStep]; exact hMem
+    · intro endOff hEo
+      rcases hCmp with hNone | hEq
+      · simp [hEo] at hNone
+      · rw [← hReg]
+        exact hZf endOff (hEq ▸ hEo)
 
 /-- Lattice monotonicity of relational concretization: if `a₁ ⊑ a₂`, then `γ(a₁) ⊆ γ(a₂)`. -/
 theorem relCompat_mono {L : MemoryLayout} {a₁ a₂ : AbsState} {s₁ s₂ : ConcState}
     (hle : AbsState.le a₁ a₂ = true) (hc : RelCompat L a₁ s₁ s₂) :
     RelCompat L a₂ s₁ s₂ := by
   simp only [AbsState.le, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hle
-  rcases hle with ⟨⟨⟨⟨⟨⟨hRegs, hFlags⟩, hStack⟩, hWiped⟩, hStackWiped⟩, hStackPtrs⟩, _hFreeChk⟩
+  rcases hle with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hRegs, hFlags⟩, hCf⟩, hStack⟩, hWiped⟩, hStackWiped⟩, hStackPtrs⟩, hObjPtrs⟩, hWipe⟩, _hFreeChk⟩
   refine {
     pcEq := hc.pcEq
     haltedEq := hc.haltedEq
@@ -770,6 +865,7 @@ theorem relCompat_mono {L : MemoryLayout} {a₁ a₂ : AbsState} {s₁ s₂ : Co
       · simp [hz] at hfalse
       · exact hc.regZeroOk r hz1
     flagsEq := fun hpub => hc.flagsEq (taint_le_pub hFlags hpub)
+    cfEq := fun hpub => hc.cfEq (taint_le_pub hCf hpub)
     memLowEq := fun a hNotSec2 hNotHeap => by
       apply hc.memLowEq a _ hNotHeap
       rintro ⟨o, ho1, ha⟩
@@ -789,6 +885,10 @@ theorem relCompat_mono {L : MemoryLayout} {a₁ a₂ : AbsState} {s₁ s₂ : Co
       subst hoEq
       have ⟨hIn, hCompat⟩ := hc.stackPtrsOk o1 p1 hmem1
       exact ⟨hIn, ptrCompat_le hpLe hCompat⟩
+    objPtrSlotsOk := fun id off hmem2 => by
+      have hmem1 : (id, off) ∈ a₁.objPtrSlots := List.contains_iff_mem.mp (hObjPtrs (id, off) hmem2)
+      exact hc.objPtrSlotsOk id off hmem1
+    stackWipeOk := stackWipeCompat_le hWipe hc.stackWipeOk
   }
 
 /-! ## Section 5: Memory Address, Load, Store, and Register Transfer Lemmas -/
@@ -887,7 +987,27 @@ private theorem loadMemLE_eq_of_pub {L : MemoryLayout} {abs : AbsState} {s₁ s�
   unfold loadMemTaint at hlt
   cases hr : resolveMemAddr abs ma with
   | unknown => simp [hr] at hlt
-  | heapObj _ _ => simp [hr] at hlt
+  | heapObj id ho =>
+    cases ho with
+    | none => simp [hr] at hlt
+    | some off =>
+      simp only [hr] at hlt hres
+      simp only [ptrCompat] at hres
+      cases hcond : (w == .w64 && abs.objPtrSlots.contains (id, off)) with
+      | false => rw [hcond] at hlt; simp at hlt
+      | true =>
+        simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+        rcases hcond with ⟨hw64, hcon⟩
+        subst hw64
+        have hmem := List.contains_iff_mem.mp hcon
+        apply readMemLE_eq
+        intro i hi
+        have hSlot := hc.objPtrSlotsOk id off hmem i hi
+        have hAddr : evalMemAddr s₁.regs npc ma + BitVec.ofNat 64 i =
+                     L.heapBase id + BitVec.ofInt 64 (off + Int.ofNat i) := by
+          rw [hres.1, ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+        rw [hAddr]
+        exact hSlot.2
   | spOff off =>
     simp only [hr] at hlt hRegSafe hres
     simp only [ptrCompat] at hres
@@ -931,16 +1051,70 @@ private theorem loadMemLE_eq_of_pub {L : MemoryLayout} {abs : AbsState} {s₁ s�
     · rintro ⟨id, ho, h0, hltH, hEqH⟩
       exact L.globalDisjointHeap _ id ho hGl h0 hltH hEqH
 
-private theorem relCompat_updateRegs {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
+private theorem stackWipeCompat_killReg {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
+    (hc : RelCompat L abs s₁ s₂) {npc : BitVec 64} {r : X86Reg} {w : OpWidth} {v₁ v₂ : BitVec 64}
+    {fl₁ fl₂ : RFlags} (hFlSame : fl₁.zf = s₁.flags.zf ∧ fl₂.zf = s₂.flags.zf) :
+    ∀ sw, killWipeOnReg abs.stackWipe r = some sw →
+      stackWipeCompat L sw
+        { pc := npc, regs := writeRegW s₁.regs w r v₁, flags := fl₁, mem := s₁.mem, halted := false }
+        { pc := npc, regs := writeRegW s₂.regs w r v₂, flags := fl₂, mem := s₂.mem, halted := false } := by
+  intro sw hsw
+  cases hcur : abs.stackWipe with
+  | none => simp [killWipeOnReg, hcur] at hsw
+  | some s =>
+    simp only [killWipeOnReg, hcur] at hsw
+    split at hsw
+    · contradiction
+    · rename_i hne
+      injection hsw with hEq; subst hEq
+      have hneR : s.ptrReg ≠ r := fun h => hne (beq_iff_eq.mpr h)
+      rcases hc.stackWipeOk s hcur with ⟨k, hR1, hR2, hIn, hMem, hZf⟩
+      refine ⟨k, ?_, ?_, hIn, hMem, ?_⟩
+      · dsimp only; rw [writeRegW_other hneR]; exact hR1
+      · dsimp only; rw [writeRegW_other hneR]; exact hR2
+      · intro endOff hEo
+        dsimp only
+        rw [writeRegW_other hneR, writeRegW_other hneR, hFlSame.1, hFlSame.2]
+        exact hZf endOff hEo
+
+private theorem stackWipeCompat_killReg_clearCmp {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
+    (hc : RelCompat L abs s₁ s₂) {npc : BitVec 64} {r : X86Reg} {w : OpWidth} {v₁ v₂ : BitVec 64}
+    {fl₁ fl₂ : RFlags} :
+    ∀ sw, clearWipeCmp (killWipeOnReg abs.stackWipe r) = some sw →
+      stackWipeCompat L sw
+        { pc := npc, regs := writeRegW s₁.regs w r v₁, flags := fl₁, mem := s₁.mem, halted := false }
+        { pc := npc, regs := writeRegW s₂.regs w r v₂, flags := fl₂, mem := s₂.mem, halted := false } := by
+  intro sw hsw
+  cases hcur : abs.stackWipe with
+  | none => simp [killWipeOnReg, clearWipeCmp, hcur] at hsw
+  | some s =>
+    simp only [killWipeOnReg, clearWipeCmp, hcur] at hsw
+    split at hsw
+    · simp at hsw
+    · rename_i hne
+      simp only [Option.map_some, Option.some.injEq] at hsw
+      subst hsw
+      have hneR : s.ptrReg ≠ r := fun h => hne (beq_iff_eq.mpr h)
+      rcases hc.stackWipeOk s hcur with ⟨k, hR1, hR2, hIn, hMem, _⟩
+      refine ⟨k, ?_, ?_, hIn, hMem, fun _ h => by simp [StackWipeState.clearCmp] at h⟩
+      · simp only [StackWipeState.clearCmp]; rw [writeRegW_other hneR]; exact hR1
+      · simp only [StackWipeState.clearCmp]; rw [writeRegW_other hneR]; exact hR2
+
+private theorem relCompat_updateRegs_full {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
     (hc : RelCompat L abs s₁ s₂)
     {npc : BitVec 64} {r : X86Reg} {w : OpWidth} {v₁ v₂ : BitVec 64}
-    {valT : Taint} {p : PtrOrigin} {z : Bool} {fl₁ fl₂ : RFlags} {flT : Taint}
+    {valT : Taint} {p : PtrOrigin} {z : Bool} {fl₁ fl₂ : RFlags} {flT cfT : Taint}
+    {sw' : Option StackWipeState}
     (hVal : valT = .pub → v₁ = v₂)
     (hPtr : w = .w64 → writeRegTaint abs w r valT = .pub → ptrCompat L p v₁ v₂)
     (hZero : w.overwritesFullReg = true → writeRegTaint abs w r valT = .pub → z = true →
       v₁ &&& widthMask w = 0#64 ∧ v₂ &&& widthMask w = 0#64)
-    (hFl : flT = .pub → fl₁ = fl₂) :
-    RelCompat L { setRegW abs w r valT p z with flagsTaint := flT }
+    (hFl : flT = .pub → fl₁ = fl₂)
+    (hCf : cfT = .pub → fl₁.cf = fl₂.cf)
+    (hSw : ∀ sw, sw' = some sw → stackWipeCompat L sw
+      { pc := npc, regs := writeRegW s₁.regs w r v₁, flags := fl₁, mem := s₁.mem, halted := false }
+      { pc := npc, regs := writeRegW s₂.regs w r v₂, flags := fl₂, mem := s₂.mem, halted := false }) :
+    RelCompat L { setRegW abs w r valT p z with flagsTaint := flT, cfTaint := cfT, stackWipe := sw' }
       { pc := npc, regs := writeRegW s₁.regs w r v₁, flags := fl₁, mem := s₁.mem, halted := false }
       { pc := npc, regs := writeRegW s₂.regs w r v₂, flags := fl₂, mem := s₂.mem, halted := false } := by
   refine {
@@ -999,16 +1173,49 @@ private theorem relCompat_updateRegs {L : MemoryLayout} {abs : AbsState} {s₁ s
         rw [writeRegW_other hrr, writeRegW_other hrr]
         exact hc.regZeroOk r' hz
     flagsEq := hFl
+    cfEq := hCf
     memLowEq := hc.memLowEq
     heapWipedOk := hc.heapWipedOk
     stackWipedOk := hc.stackWipedOk
     stackPtrsOk := hc.stackPtrsOk
+    objPtrSlotsOk := hc.objPtrSlotsOk
+    stackWipeOk := hSw
   }
 
-private theorem relCompat_storeMem_ptr {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
+private theorem relCompat_updateRegs_keepFlags {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
+    (hc : RelCompat L abs s₁ s₂)
+    {npc : BitVec 64} {r : X86Reg} {w : OpWidth} {v₁ v₂ : BitVec 64}
+    {valT : Taint} {p : PtrOrigin} {z : Bool}
+    (hVal : valT = .pub → v₁ = v₂)
+    (hPtr : w = .w64 → writeRegTaint abs w r valT = .pub → ptrCompat L p v₁ v₂)
+    (hZero : w.overwritesFullReg = true → writeRegTaint abs w r valT = .pub → z = true →
+      v₁ &&& widthMask w = 0#64 ∧ v₂ &&& widthMask w = 0#64) :
+    RelCompat L (setRegW abs w r valT p z)
+      { pc := npc, regs := writeRegW s₁.regs w r v₁, flags := s₁.flags, mem := s₁.mem, halted := false }
+      { pc := npc, regs := writeRegW s₂.regs w r v₂, flags := s₂.flags, mem := s₂.mem, halted := false } :=
+  relCompat_updateRegs_full hc hVal hPtr hZero hc.flagsEq hc.cfEq
+    (stackWipeCompat_killReg hc ⟨rfl, rfl⟩)
+
+private theorem relCompat_updateRegs {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
+    (hc : RelCompat L abs s₁ s₂)
+    {npc : BitVec 64} {r : X86Reg} {w : OpWidth} {v₁ v₂ : BitVec 64}
+    {valT : Taint} {p : PtrOrigin} {z : Bool} {fl₁ fl₂ : RFlags} {flT : Taint}
+    (hVal : valT = .pub → v₁ = v₂)
+    (hPtr : w = .w64 → writeRegTaint abs w r valT = .pub → ptrCompat L p v₁ v₂)
+    (hZero : w.overwritesFullReg = true → writeRegTaint abs w r valT = .pub → z = true →
+      v₁ &&& widthMask w = 0#64 ∧ v₂ &&& widthMask w = 0#64)
+    (hFl : flT = .pub → fl₁ = fl₂) :
+    RelCompat L { setRegW abs w r valT p z with
+      flagsTaint := flT, cfTaint := flT, stackWipe := clearWipeCmp (setRegW abs w r valT p z).stackWipe }
+      { pc := npc, regs := writeRegW s₁.regs w r v₁, flags := fl₁, mem := s₁.mem, halted := false }
+      { pc := npc, regs := writeRegW s₂.regs w r v₂, flags := fl₂, mem := s₂.mem, halted := false } :=
+  relCompat_updateRegs_full hc hVal hPtr hZero hFl (fun hp => congrArg RFlags.cf (hFl hp))
+    (stackWipeCompat_killReg_clearCmp hc)
+
+private theorem relCompat_storeMem_ptr_full {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
     (hc : RelCompat L abs s₁ s₂)
     {npc : BitVec 64} {ma : MemAddr} {w : OpWidth} {v₁ v₂ : BitVec 64}
-    {valT : Taint} {isZero : Bool} {fl₁ fl₂ : RFlags} {flT : Taint}
+    {valT : Taint} {isZero : Bool} {fl₁ fl₂ : RFlags} {flT cfT : Taint}
     (hpubAddr : memAddrRegsPublic abs ma = true)
     (hTrack : valT = .pub ∨ (∃ off, resolveMemAddr abs ma = .spOff off) ∨
               (∃ id o, resolveMemAddr abs ma = .heapObj id o))
@@ -1027,9 +1234,10 @@ private theorem relCompat_storeMem_ptr {L : MemoryLayout} {abs : AbsState} {s₁
     (hVal : valT = .pub → v₁ = v₂)
     (hZero : isZero = true → v₁ &&& widthMask w = 0#64 ∧ v₂ &&& widthMask w = 0#64)
     (hFl : flT = .pub → fl₁ = fl₂)
+    (hCf : cfT = .pub → fl₁.cf = fl₂.cf)
     (valPtr : PtrOrigin)
     (hValPtr : valT = .pub → w = .w64 → ptrCompat L valPtr v₁ v₂) :
-    RelCompat L { storeMemAbs abs ma w valT isZero valPtr with flagsTaint := flT }
+    RelCompat L { storeMemAbs abs ma w valT isZero valPtr with flagsTaint := flT, cfTaint := cfT }
       { pc := npc, regs := s₁.regs, flags := fl₁, mem := writeMemLE s₁.mem (evalMemAddr s₂.regs npc ma) w v₁, halted := false }
       { pc := npc, regs := s₂.regs, flags := fl₂, mem := writeMemLE s₂.mem (evalMemAddr s₂.regs npc ma) w v₂, halted := false } := by
   have hea := evalMemAddr_eq (npc := npc) hc hpubAddr
@@ -1393,7 +1601,71 @@ private theorem relCompat_storeMem_ptr {L : MemoryLayout} {abs : AbsState} {s₁
       simp only [hr] at hmem; cases isZero <;> simp at hmem
     | unknown =>
       simp only [hr] at hmem; cases isZero <;> simp at hmem
-  rw [hea] at hMem hWiped hStackWiped hStackPtrs
+  have hObjPtrs : ∀ id off, (id, off) ∈ (storeMemAbs abs ma w valT isZero valPtr).objPtrSlots →
+      ∀ i, i < 8 →
+        L.isHeapAddr id (L.heapBase id + BitVec.ofInt 64 (off + Int.ofNat i)) ∧
+        writeMemLE s₁.mem (evalMemAddr s₁.regs npc ma) w v₁ (L.heapBase id + BitVec.ofInt 64 (off + Int.ofNat i)) =
+        writeMemLE s₂.mem (evalMemAddr s₂.regs npc ma) w v₂ (L.heapBase id + BitVec.ofInt 64 (off + Int.ofNat i)) := by
+    intro id off hmem i hi
+    unfold storeMemAbs at hmem
+    cases hr : resolveMemAddr abs ma with
+    | spOff soff =>
+      simp only [hr] at hmem hres hRegSafe
+      simp only [ptrCompat] at hres
+      have ⟨hHeap, hmEq⟩ := hc.objPtrSlotsOk id off hmem i hi
+      rcases hHeap with ⟨o2, h0, hlt, hEq2⟩
+      refine ⟨⟨o2, h0, hlt, hEq2⟩, ?_⟩
+      have hNT1 : ∀ j, j < w.byteSize → L.heapBase id + BitVec.ofInt 64 (off + Int.ofNat i) ≠ evalMemAddr s₁.regs npc ma + BitVec.ofNat 64 j := by
+        intro j hj
+        have hIn := hRegSafe j hj
+        have hStep : evalMemAddr s₁.regs npc ma + BitVec.ofNat 64 j = L.sp0 + BitVec.ofInt 64 (soff + Int.ofNat j) := by
+          rw [hres.1, ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+        rw [hStep, hEq2]
+        exact (L.stackHeapDisjoint id (soff + Int.ofNat j) o2 hIn.1 hIn.2 h0 hlt).symm
+      have hNT2 : ∀ j, j < w.byteSize → L.heapBase id + BitVec.ofInt 64 (off + Int.ofNat i) ≠ evalMemAddr s₂.regs npc ma + BitVec.ofNat 64 j := by
+        rw [← hea]; exact hNT1
+      rw [writeMemLE_other hNT1, writeMemLE_other hNT2]
+      exact hmEq
+    | heapObj hid ho =>
+      simp only [hr] at hmem hRegSafe
+      cases hvt : valT with
+      | pub =>
+        simp only [hvt, beq_self_eq_true, ↓reduceIte] at hmem
+        have ⟨hHeap, hmEq⟩ := hc.objPtrSlotsOk id off hmem i hi
+        have hv := hVal hvt; subst hv
+        refine ⟨hHeap, ?_⟩
+        rw [← hea]
+        exact writeMemLE_eq_of_mem_eq hmEq
+      | sec =>
+        simp only [hvt] at hmem
+        have hmem' : (id, off) ∈ abs.objPtrSlots ∧ id ≠ hid := by
+          simpa using hmem
+        rcases hmem' with ⟨hOld, hNeId⟩
+        have ⟨hHeap, hmEq⟩ := hc.objPtrSlotsOk id off hOld i hi
+        rcases hHeap with ⟨o2, h0, hlt, hEq2⟩
+        refine ⟨⟨o2, h0, hlt, hEq2⟩, ?_⟩
+        have hNT1 : ∀ j, j < w.byteSize → L.heapBase id + BitVec.ofInt 64 (off + Int.ofNat i) ≠ evalMemAddr s₁.regs npc ma + BitVec.ofNat 64 j := by
+          intro j hj
+          rcases (hRegSafe j hj).1 with ⟨o', ho0, holt, hEq'⟩
+          rw [hEq2, hEq']
+          exact L.heapHeapDisjoint id hid o2 o' hNeId h0 hlt ho0 holt
+        have hNT2 : ∀ j, j < w.byteSize → L.heapBase id + BitVec.ofInt 64 (off + Int.ofNat i) ≠ evalMemAddr s₂.regs npc ma + BitVec.ofNat 64 j := by
+          intro j hj
+          rcases (hRegSafe j hj).2 with ⟨o', ho0, holt, hEq'⟩
+          rw [hEq2, hEq']
+          exact L.heapHeapDisjoint id hid o2 o' hNeId h0 hlt ho0 holt
+        rw [writeMemLE_other hNT1, writeMemLE_other hNT2]
+        exact hmEq
+    | globalPtr =>
+      simp only [hr] at hmem; cases isZero <;> simp at hmem
+    | unknown =>
+      simp only [hr] at hmem; cases isZero <;> simp at hmem
+  have hSwNone : (storeMemAbs abs ma w valT isZero valPtr).stackWipe = none := by
+    unfold storeMemAbs
+    cases resolveMemAddr abs ma <;> simp
+    · cases isZero <;> simp
+    · cases isZero <;> simp
+  rw [hea] at hMem hWiped hStackWiped hStackPtrs hObjPtrs
   refine {
     pcEq := rfl
     haltedEq := rfl
@@ -1424,11 +1696,43 @@ private theorem relCompat_storeMem_ptr {L : MemoryLayout} {abs : AbsState} {s₁
         · cases isZero <;> simp
       rw [h] at hz; exact hc.regZeroOk r hz
     flagsEq := hFl
+    cfEq := hCf
     memLowEq := hMem
     heapWipedOk := hWiped
     stackWipedOk := hStackWiped
     stackPtrsOk := hStackPtrs
+    objPtrSlotsOk := hObjPtrs
+    stackWipeOk := fun _ h => by simp [hSwNone] at h
   }
+
+private theorem relCompat_storeMem_ptr {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
+    (hc : RelCompat L abs s₁ s₂)
+    {npc : BitVec 64} {ma : MemAddr} {w : OpWidth} {v₁ v₂ : BitVec 64}
+    {valT : Taint} {isZero : Bool} {fl₁ fl₂ : RFlags} {flT : Taint}
+    (hpubAddr : memAddrRegsPublic abs ma = true)
+    (hTrack : valT = .pub ∨ (∃ off, resolveMemAddr abs ma = .spOff off) ∨
+              (∃ id o, resolveMemAddr abs ma = .heapObj id o))
+    (hRegSafe :
+      match resolveMemAddr abs ma with
+      | .spOff off => ∀ i, i < w.byteSize → L.inStackOff (off + Int.ofNat i)
+      | .heapObj id _ =>
+        ∀ i, i < w.byteSize →
+          L.isHeapAddr id (evalMemAddr s₁.regs npc ma + BitVec.ofNat 64 i) ∧
+          L.isHeapAddr id (evalMemAddr s₂.regs npc ma + BitVec.ofNat 64 i)
+      | .globalPtr =>
+        ∀ i, i < w.byteSize →
+          L.isGlobal (evalMemAddr s₁.regs npc ma + BitVec.ofNat 64 i) ∧
+          L.isGlobal (evalMemAddr s₂.regs npc ma + BitVec.ofNat 64 i)
+      | .unknown => True)
+    (hVal : valT = .pub → v₁ = v₂)
+    (hZero : isZero = true → v₁ &&& widthMask w = 0#64 ∧ v₂ &&& widthMask w = 0#64)
+    (hFl : flT = .pub → fl₁ = fl₂)
+    (valPtr : PtrOrigin)
+    (hValPtr : valT = .pub → w = .w64 → ptrCompat L valPtr v₁ v₂) :
+    RelCompat L { storeMemAbs abs ma w valT isZero valPtr with flagsTaint := flT, cfTaint := flT }
+      { pc := npc, regs := s₁.regs, flags := fl₁, mem := writeMemLE s₁.mem (evalMemAddr s₂.regs npc ma) w v₁, halted := false }
+      { pc := npc, regs := s₂.regs, flags := fl₂, mem := writeMemLE s₂.mem (evalMemAddr s₂.regs npc ma) w v₂, halted := false } :=
+  relCompat_storeMem_ptr_full hc hpubAddr hTrack hRegSafe hVal hZero hFl (fun hp => congrArg RFlags.cf (hFl hp)) valPtr hValPtr
 
 private theorem relCompat_storeMem {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
     (hc : RelCompat L abs s₁ s₂)
@@ -1452,7 +1756,7 @@ private theorem relCompat_storeMem {L : MemoryLayout} {abs : AbsState} {s₁ s�
     (hVal : valT = .pub → v₁ = v₂)
     (hZero : isZero = true → v₁ &&& widthMask w = 0#64 ∧ v₂ &&& widthMask w = 0#64)
     (hFl : flT = .pub → fl₁ = fl₂) :
-    RelCompat L { storeMemAbs abs ma w valT isZero with flagsTaint := flT }
+    RelCompat L { storeMemAbs abs ma w valT isZero with flagsTaint := flT, cfTaint := flT }
       { pc := npc, regs := s₁.regs, flags := fl₁, mem := writeMemLE s₁.mem (evalMemAddr s₂.regs npc ma) w v₁, halted := false }
       { pc := npc, regs := s₂.regs, flags := fl₂, mem := writeMemLE s₂.mem (evalMemAddr s₂.regs npc ma) w v₂, halted := false } :=
   relCompat_storeMem_ptr hc hpubAddr hTrack hRegSafe hVal hZero hFl .unknown (fun _ _ => trivial)
@@ -1488,13 +1792,19 @@ private theorem relCompat_storeMem_keepFlags_ptr {L : MemoryLayout} {abs : AbsSt
     cases resolveMemAddr abs ma <;> simp
     · cases isZero <;> simp
     · cases isZero <;> simp
-  have hMain := relCompat_storeMem_ptr hc hpubAddr hTrack hRegSafe hVal hZero
-    (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint) hc.flagsEq valPtr hValPtr
-  have hAbsEq : { storeMemAbs abs ma w valT isZero valPtr with flagsTaint := abs.flagsTaint } =
+  have hcfEq : (storeMemAbs abs ma w valT isZero valPtr).cfTaint = abs.cfTaint := by
+    unfold storeMemAbs
+    cases resolveMemAddr abs ma <;> simp
+    · cases isZero <;> simp
+    · cases isZero <;> simp
+  have hMain := relCompat_storeMem_ptr_full hc hpubAddr hTrack hRegSafe hVal hZero
+    (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint) (cfT := abs.cfTaint)
+    hc.flagsEq hc.cfEq valPtr hValPtr
+  have hAbsEq : { storeMemAbs abs ma w valT isZero valPtr with flagsTaint := abs.flagsTaint, cfTaint := abs.cfTaint } =
                 storeMemAbs abs ma w valT isZero valPtr := by
     cases h : storeMemAbs abs ma w valT isZero valPtr
-    simp only [h] at hflEq
-    simp [hflEq]
+    simp only [h] at hflEq hcfEq
+    simp [hflEq, hcfEq]
   rwa [hAbsEq] at hMain
 
 private theorem relCompat_storeMem_keepFlags {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
@@ -1712,11 +2022,89 @@ private theorem evalShift_fst_eq (op : ShiftOp) (w : OpWidth) (v₁ v₂ : BitVe
   by_cases h : ((if w == .w64 then c.toNat % 64 else c.toNat % 32) == 0) = true <;>
     simp only [h, ↓reduceIte, Bool.false_eq_true]
 
+private theorem bv64_sub_beq_zero (a b : BitVec 64) : (a - b == 0#64) = (a == b) := by
+  by_cases h : a = b
+  · subst h; simp
+  · have hne : a - b ≠ 0#64 := by
+      intro h0
+      apply h
+      have h1 : a - b + b = 0#64 + b := congrArg (· + b) h0
+      rw [BitVec.sub_add_cancel, BitVec.zero_add] at h1
+      exact h1
+    rw [beq_false_of_ne hne, beq_false_of_ne h]
+
+private theorem bv64_beq_comm (a b : BitVec 64) : (a == b) = (b == a) := by
+  by_cases h : a = b
+  · subst h; rfl
+  · rw [beq_false_of_ne h, beq_false_of_ne (Ne.symm h)]
+
+private theorem memAddr_beq_eq {a b : MemAddr} (h : (a == b) = true) : a = b := by
+  rcases a with ⟨b1, i1, s1, d1, r1⟩
+  rcases b with ⟨b2, i2, s2, d2, r2⟩
+  change (b1 == b2 && (i1 == i2 && (s1 == s2 && (d1 == d2 && r1 == r2)))) = true at h
+  simp only [Bool.and_eq_true, beq_iff_eq] at h
+  rcases h with ⟨rfl, rfl, rfl, rfl, rfl⟩
+  rfl
+
+private theorem evalShift_cf_eq (op : ShiftOp) (w : OpWidth) (v₁ v₂ : BitVec 64)
+    (c : BitVec 6) (f₁ f₂ : RFlags) (hv : v₁ = v₂) (hcf : f₁.cf = f₂.cf) :
+    (evalShift op w v₁ c f₁).snd.cf = (evalShift op w v₂ c f₂).snd.cf := by
+  subst hv
+  unfold evalShift
+  by_cases h : ((if w == .w64 then c.toNat % 64 else c.toNat % 32) == 0) = true
+  · simp only [h, ↓reduceIte, hcf]
+  · simp only [h, Bool.false_eq_true, ↓reduceIte]
+    cases op <;> rfl
+
+private theorem evalShiftDouble_cf_eq (left : Bool) (w : OpWidth) (a₁ a₂ b₁ b₂ : BitVec 64)
+    (c : BitVec 6) (f₁ f₂ : RFlags) (ha : a₁ = a₂) (hb : b₁ = b₂) (hcf : f₁.cf = f₂.cf) :
+    (evalShiftDouble left w a₁ b₁ c f₁).snd.cf = (evalShiftDouble left w a₂ b₂ c f₂).snd.cf := by
+  subst ha; subst hb
+  unfold evalShiftDouble
+  dsimp only
+  by_cases h : ((if w == .w64 then c.toNat % 64 else c.toNat % 32) == 0 ||
+                decide ((if w == .w64 then c.toNat % 64 else c.toNat % 32) > w.bitWidth)) = true
+  · simp only [h, ↓reduceIte, hcf]
+  · simp only [h, Bool.false_eq_true, ↓reduceIte]
+
+private theorem stackWipeCompat_clearCmp {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
+    (hc : RelCompat L abs s₁ s₂) {npc : BitVec 64} {fl₁ fl₂ : RFlags} :
+    ∀ sw, clearWipeCmp abs.stackWipe = some sw →
+      stackWipeCompat L sw
+        { pc := npc, regs := s₁.regs, flags := fl₁, mem := s₁.mem, halted := false }
+        { pc := npc, regs := s₂.regs, flags := fl₂, mem := s₂.mem, halted := false } := by
+  intro sw hsw
+  cases hcur : abs.stackWipe with
+  | none => simp [clearWipeCmp, hcur] at hsw
+  | some s =>
+    simp only [clearWipeCmp, hcur, Option.map_some, Option.some.injEq] at hsw
+    subst hsw
+    rcases hc.stackWipeOk s hcur with ⟨k, hR1, hR2, hIn, hMem, _⟩
+    exact ⟨k, hR1, hR2, hIn, hMem, fun _ h => by simp [StackWipeState.clearCmp] at h⟩
+
+private theorem evalCond_eq_of_condFlagsTaint {L : MemoryLayout} {abs : AbsState} {s₁ s₂ : ConcState}
+    (hc : RelCompat L abs s₁ s₂) (cc : CondCode) (hp : condFlagsTaint abs cc = .pub) :
+    evalCond s₁.flags cc = evalCond s₂.flags cc := by
+  cases cc with
+  | b | ae =>
+    simp only [condFlagsTaint] at hp
+    simp [evalCond, hc.cfEq hp]
+  | o | no | e | ne | be | a | s | ns | l | ge | le | g =>
+    simp only [condFlagsTaint] at hp
+    rw [hc.flagsEq hp]
+
+private theorem foldl_setReg_objPtrSlots (regs : List X86Reg) (f : AbsState → X86Reg → AbsState)
+    (hf : ∀ s r, (f s r).objPtrSlots = s.objPtrSlots) (abs : AbsState) :
+    (regs.foldl f abs).objPtrSlots = abs.objPtrSlots := by
+  induction regs generalizing abs with
+  | nil => rfl
+  | cons x xs ih => simp only [List.foldl_cons]; rw [ih, hf]
+
 /-- **Single-Step Non-Circular Soundness Theorem (`step_sound`)**.
     If two concrete states `s₁, s₂` satisfy `RelCompat L abs s₁ s₂` and `checkInstr cfg abs di`
     reports zero violations on the fetched instruction `di`, then:
     1. Both concrete executions produce the **exact same `LeakEvent` `ev`**;
-    2. Post-states `s₁', s₂'` satisfy `RelCompat L (stepAbs cfg abs di) s₁' s₂'`;
+    2. Post-states `s₁', s₂'` satisfy `RelCompat L (stepAbsEdge cfg abs di s₁'.pc) s₁' s₂'`;
     3. If execution does not halt, `s₁'.pc ∈ succPcs cfg di`;
     4. If execution halts (`ret` or tail-`free`), every byte in the stack frame is equal;
     5. Any observed `freeResidue` is provably all-zero (`List.replicate cfg.expectWipeBytes 0#8`). -/
@@ -1726,6 +2114,7 @@ theorem step_sound
     (hProgFree : prog.freeAddrs = fun addr => (cfg.freeTargetOffset? addr).map (fun off => (off, cfg.expectWipeBytes)))
     (hProgAlloc : prog.allocAddrs = fun addr => cfg.isAllocTarget addr)
     (hProgSecretCallee : prog.secretCalleeAddrs = fun addr => cfg.isTailSecretCallee addr)
+    (hProgSecretObjRet : prog.secretObjRetAddrs = fun addr => cfg.isSecretObjRetTarget addr)
     (hc : RelCompat L abs s₁ s₂)
     (hNotHalted : s₁.halted = false)
     (hFetch : prog.fetch s₁.pc = some di)
@@ -1736,7 +2125,7 @@ theorem step_sound
     ∃ ev s₁' s₂',
       stepConc prog ext s₁ = some (ev, s₁') ∧
       stepConc prog ext s₂ = some (ev, s₂') ∧
-      RelCompat L (stepAbs cfg abs di) s₁' s₂' ∧
+      RelCompat L (stepAbsEdge cfg abs di s₁'.pc) s₁' s₂' ∧
       (s₁'.halted = false → s₁'.pc ∈ succPcs cfg di) ∧
       (s₁'.halted = true → ∀ o, L.inStackOff o →
         s₁'.mem (L.sp0 + BitVec.ofInt 64 o) = s₂'.mem (L.sp0 + BitVec.ofInt 64 o)) ∧
@@ -1748,9 +2137,12 @@ theorem step_sound
   | movRR w dst src =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
-        (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
+    · simp only [stepAbsEdge, stepAbs, hins]
+      have hbase := relCompat_updateRegs_keepFlags hc (npc := di.nextPc) (w := w) (r := dst)
+        (v₁ := readRegW s₁.regs w src) (v₂ := readRegW s₂.regs w src)
+        (valT := abs.regTaint src)
+        (p := if w == .w64 then abs.regPtr src else .unknown)
+        (z := abs.regZero src)
         (fun hpub => readRegW_eq (hc.regEq src hpub))
         (fun hw64 _ => by
           subst hw64
@@ -1762,22 +2154,60 @@ theorem step_sound
         (fun _ _ hz => by
           have ⟨h1, h2⟩ := hc.regZeroOk src hz
           simp [readRegW, h1, h2])
-        hc.flagsEq
+      refine { hbase with stackWipeOk := ?_ }
+      intro sw hsw
+      by_cases hcond : (w == .w64 && src == .rsp && dst != .rsp && abs.regTaint .rsp == .pub) = true
+      · simp only [hcond, ↓reduceIte] at hsw
+        simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at hcond
+        rcases hcond with ⟨⟨⟨hw64, hsrc⟩, hdstNe⟩, hspPub⟩
+        subst hw64; subst hsrc
+        cases hspP : abs.regPtr .rsp with
+        | spOff startOff =>
+          simp only [hspP] at hsw
+          cases hwinS : stackOffInWindow startOff with
+          | true =>
+            simp only [hwinS, ↓reduceIte, Option.some.injEq] at hsw
+            subst hsw
+            have hspOk := hc.regPtrOk .rsp
+            rw [hspP] at hspOk; simp only [ptrCompat] at hspOk
+            have hmask : ∀ x : BitVec 64, x &&& widthMask .w64 = x := fun x => by
+              have : widthMask .w64 = BitVec.allOnes 64 := rfl
+              rw [this, BitVec.and_allOnes]
+            have h0 : startOff + Int.ofNat (8 * 0) = startOff := by
+              change startOff + 0 = startOff; omega
+            refine ⟨0, ?_, ?_, ?_, ?_, fun _ h => by simp at h⟩
+            · simp only [h0, writeRegW_same_64, readRegW, hmask]
+              exact hspOk.1
+            · simp only [h0, writeRegW_same_64, readRegW, hmask]
+              exact hspOk.2
+            · rw [h0]
+              exact stackOffInWindow_to_inStackOff L hwinS
+            · intro o hlo hhi
+              simp only [h0, Bool.false_eq_true, ↓reduceIte] at hhi
+              change o < startOff + 0 at hhi
+              change startOff ≤ o at hlo
+              omega
+          | false =>
+            simp only [hwinS, Bool.false_eq_true, ↓reduceIte] at hsw
+            exact hbase.stackWipeOk sw hsw
+        | heapObj _ _ | globalPtr | unknown =>
+          simp only [hspP] at hsw
+          exact hbase.stackWipeOk sw hsw
+      · simp only [hcond, Bool.false_eq_true, ↓reduceIte] at hsw
+        exact hbase.stackWipeOk sw hsw
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
   | movRI w dst imm =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
-        (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_updateRegs_keepFlags hc
         (fun _ => rfl)
         (fun _ _ => trivial)
         (fun _ _ hz => by
           have hze : imm &&& widthMask w = 0#64 := eq_of_beq hz
           exact ⟨hze, hze⟩)
-        hc.flagsEq
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -1788,9 +2218,8 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
-        (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_updateRegs_keepFlags hc
         (fun hlt => loadMemLE_eq_of_pub hc hWin hpub hSafe hlt)
         (fun hw64 htp => by
           subst hw64
@@ -1804,9 +2233,16 @@ theorem step_sound
             have hCompat := lookupStackPtr_compat hc off
             rw [← hres.1, hea] at hCompat
             exact hCompat
-          | heapObj _ _ | globalPtr | unknown => trivial)
+          | heapObj id ho =>
+            cases ho with
+            | none => trivial
+            | some off =>
+              dsimp only
+              split
+              · exact loadMemLE_eq_of_pub hc hWin hpub hSafe htp
+              · trivial
+          | globalPtr | unknown => trivial)
         (fun _ _ hz => by contradiction)
-        hc.flagsEq
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -1816,10 +2252,16 @@ theorem step_sound
     have htrk := storeTrack_of_check hCheck.2
     have hea := evalMemAddr_eq (npc := di.nextPc) hc hpub
     simp only [StepRegionSafe, hins] at hSafe
+    have hSafeMa := hSafe.1
+    have hSafeWipe := hSafe.2
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_storeMem_keepFlags_ptr hc hpub htrk hSafe
+    · simp only [stepAbsEdge, stepAbs, hins]
+      have hbase := relCompat_storeMem_keepFlags_ptr hc (npc := di.nextPc) (ma := addr) (w := w)
+        (v₁ := readRegW s₁.regs w src) (v₂ := readRegW s₂.regs w src)
+        (valT := abs.regTaint src)
+        (isZero := abs.regTaint src == .pub && abs.regZero src)
+        hpub htrk hSafeMa
         (fun hsrc => readRegW_eq (hc.regEq src hsrc))
         (fun hz => by
           simp only [Bool.and_eq_true] at hz
@@ -1832,6 +2274,55 @@ theorem step_sound
                      show (0xffffffffffffffff#64 : BitVec 64) = BitVec.allOnes 64 from rfl,
                      BitVec.and_allOnes]
           exact hc.regPtrOk src)
+      refine { hbase with stackWipeOk := ?_ }
+      intro sw' hsw'
+      cases hcur : abs.stackWipe with
+      | none => simp [hcur] at hsw'
+      | some sw =>
+        simp only [hcur] at hsw' hSafeWipe
+        by_cases hcond : (w == .w64 && (abs.regTaint src == .pub && abs.regZero src) && !sw.stepDone &&
+            addr == { base := some sw.ptrReg, index := none, scale := 1, disp := 0, ripRel := false }) = true
+        · simp only [hcond, ↓reduceIte, Option.some.injEq] at hsw'
+          subst hsw'
+          simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hcond
+          rcases hcond with ⟨⟨⟨hw64, ⟨hsrcP, hsrcZ⟩⟩, hStepF⟩, hAddrEq⟩
+          have hAddrEq' := memAddr_beq_eq hAddrEq
+          subst hw64; subst hAddrEq'
+          have hSafeCond : (OpWidth.w64 == OpWidth.w64 && !sw.stepDone &&
+              ({ base := some sw.ptrReg, index := none, scale := 1, disp := 0, ripRel := false } : MemAddr) ==
+              { base := some sw.ptrReg, index := none, scale := 1, disp := 0, ripRel := false }) = true := by
+            simp [hStepF, hAddrEq]
+          simp only [hSafeCond, ↓reduceIte] at hSafeWipe
+          rcases hc.stackWipeOk sw hcur with ⟨k, hR1, hR2, hInCur, hMemPrev, _⟩
+          have ⟨hZ1, hZ2⟩ := hc.regZeroOk src hsrcZ
+          have hValZ1 : readRegW s₁.regs .w64 src &&& widthMask .w64 = 0#64 := by simp [readRegW, hZ1]
+          have hValZ2 : readRegW s₂.regs .w64 src &&& widthMask .w64 = 0#64 := by simp [readRegW, hZ2]
+          have hEa2 : evalMemAddr s₂.regs di.nextPc { base := some sw.ptrReg, index := none, scale := 1, disp := 0, ripRel := false } =
+                      L.sp0 + BitVec.ofInt 64 (sw.startOff + Int.ofNat (8 * k)) := by
+            simp [evalMemAddr, hR2]
+          refine ⟨k, hR1, hR2, hInCur, ?_, fun _ h => by simp at h⟩
+          intro o hlo hhi
+          dsimp only at hlo hhi
+          simp only [↓reduceIte] at hhi
+          by_cases hlt : o < sw.startOff + Int.ofNat (8 * k)
+          · have ⟨hInO, hm1, hm2⟩ := hMemPrev o hlo (by simp [hStepF]; exact hlt)
+            exact ⟨hInO, writeMemLE_zero_preserves hValZ1 hm1, writeMemLE_zero_preserves hValZ2 hm2⟩
+          · have hge : sw.startOff + Int.ofNat (8 * k) ≤ o := by omega
+            let i : Nat := (o - (sw.startOff + Int.ofNat (8 * k))).toNat
+            have hiLt : i < 8 := by omega
+            have hiEq : Int.ofNat i = o - (sw.startOff + Int.ofNat (8 * k)) :=
+              Int.toNat_of_nonneg (by omega)
+            have hoEq : o = (sw.startOff + Int.ofNat (8 * k)) + Int.ofNat i := by omega
+            have hInO : L.inStackOff o := by
+              rw [hoEq]
+              exact hSafeWipe (sw.startOff + Int.ofNat (8 * k)) hR1 i hiLt
+            have hAddrO : L.sp0 + BitVec.ofInt 64 o =
+                          evalMemAddr s₂.regs di.nextPc { base := some sw.ptrReg, index := none, scale := 1, disp := 0, ripRel := false } + BitVec.ofNat 64 i := by
+              rw [hoEq, hEa2, ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+            rw [hAddrO]
+            exact ⟨hInO, writeMemLE_zero_at hValZ1 hiLt, writeMemLE_zero_at hValZ2 hiLt⟩
+        · simp only [hcond, Bool.false_eq_true, ↓reduceIte] at hsw'
+          contradiction
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -1842,7 +2333,7 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       exact relCompat_storeMem_keepFlags hc hpub (Or.inl rfl) hSafe
         (fun _ => rfl)
         (fun hz => by have hze := eq_of_beq hz; exact ⟨hze, hze⟩)
@@ -1852,30 +2343,26 @@ theorem step_sound
   | movzxR srcW dstW dst src =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
-        (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_updateRegs_keepFlags hc
         (fun hpub => readRegW_eq (hc.regEq src hpub))
         (fun _ _ => trivial)
         (fun _ _ hz => by
           have ⟨h1, h2⟩ := hc.regZeroOk src hz
           simp [readRegW, h1, h2])
-        hc.flagsEq
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
   | movzxHi8 dstW dst src =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
-        (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_updateRegs_keepFlags hc
         (fun hpub => by rw [hc.regEq src hpub])
         (fun _ _ => trivial)
         (fun _ _ hz => by
           have ⟨h1, h2⟩ := hc.regZeroOk src hz
           simp [h1, h2])
-        hc.flagsEq
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -1886,29 +2373,25 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
-        (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_updateRegs_keepFlags hc
         (fun hlt => loadMemLE_eq_of_pub hc hWin hpub hSafe hlt)
         (fun _ _ => trivial)
         (fun _ _ hz => by contradiction)
-        hc.flagsEq
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
   | movsxR srcW dstW dst src =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
-        (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_updateRegs_keepFlags hc
         (fun hpub => by rw [readRegW_eq (hc.regEq src hpub)])
         (fun _ _ => trivial)
         (fun _ _ hz => by
           have ⟨h1, h2⟩ := hc.regZeroOk src hz
           have hsx : signExtend64 srcW 0#64 = 0#64 := by cases srcW <;> decide
           simp [readRegW, h1, h2, hsx])
-        hc.flagsEq
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -1919,37 +2402,31 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
-        (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_updateRegs_keepFlags hc
         (fun hlt => by rw [loadMemLE_eq_of_pub hc hWin hpub hSafe hlt])
         (fun _ _ => trivial)
         (fun _ _ hz => by contradiction)
-        hc.flagsEq
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
   | lea w dst addr =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       cases hpub : memAddrRegsPublic abs addr with
       | false =>
         simp only [Bool.not_false, ↓reduceIte]
-        exact relCompat_updateRegs hc
-          (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
+        exact relCompat_updateRegs_keepFlags hc
           (fun h => by contradiction)
           (fun _ _ => trivial)
           (fun _ _ hz => by contradiction)
-          hc.flagsEq
       | true =>
         simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-        exact relCompat_updateRegs hc
-          (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
+        exact relCompat_updateRegs_keepFlags hc
           (fun _ => evalMemAddr_eq (npc := di.nextPc) hc hpub)
           (fun _ _ => evalMemAddr_resolve (npc := di.nextPc) hc)
           (fun _ _ hz => by contradiction)
-          hc.flagsEq
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -1961,7 +2438,7 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hSpEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       cases hspP : abs.regPtr .rsp with
       | spOff off =>
         simp only [hspP] at hSafe
@@ -1997,6 +2474,7 @@ theorem step_sound
               simp only [hb, Bool.false_eq_true, ↓reduceIte] at hz
               rw [writeRegW_other hr, writeRegW_other hr]; exact hc.regZeroOk r hz
           flagsEq := hc.flagsEq
+          cfEq := hc.cfEq
           memLowEq := fun a hNotSec hNotHeap => by
             cases hsrcT : abs.regTaint src with
             | pub =>
@@ -2114,6 +2592,21 @@ theorem step_sound
               · exact hdisj (o, p) htail
             · simp only [hcond, Bool.false_eq_true, ↓reduceIte] at hmem
               exact hdisj (o, p) hmem
+          objPtrSlotsOk := fun id o hmem i hi => by
+            simp only [setReg] at hmem
+            have ⟨hHeap, hmEq⟩ := hc.objPtrSlotsOk id o hmem i hi
+            rcases hHeap with ⟨o2, h0, hlt, hEq2⟩
+            have hNT : ∀ j, j < OpWidth.w64.byteSize → L.heapBase id + BitVec.ofInt 64 (o + Int.ofNat i) ≠ (s₂.regs .rsp - 8#64) + BitVec.ofNat 64 j := by
+              intro j hj
+              have hIn := hSafe j hj
+              have hStep : (s₂.regs .rsp - 8#64) + BitVec.ofNat 64 j =
+                           L.sp0 + BitVec.ofInt 64 (off - 8 + Int.ofNat j) := by
+                rw [hSp2', ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+              rw [hStep, hEq2]
+              exact (L.stackHeapDisjoint id (off - 8 + Int.ofNat j) o2 hIn.1 hIn.2 h0 hlt).symm
+            exact ⟨⟨o2, h0, hlt, hEq2⟩,
+                   by dsimp only; rw [writeMemLE_other (w := .w64) hNT, writeMemLE_other (w := .w64) hNT]; exact hmEq⟩
+          stackWipeOk := fun _ h => by simp at h
         }
       | heapObj _ _ | globalPtr | unknown =>
         have hSrcPub : abs.regTaint src = .pub := by
@@ -2144,12 +2637,15 @@ theorem step_sound
               simp only [hb, Bool.false_eq_true, ↓reduceIte] at hz
               rw [writeRegW_other hr, writeRegW_other hr]; exact hc.regZeroOk r hz
           flagsEq := hc.flagsEq
+          cfEq := hc.cfEq
           memLowEq := fun a hNotSec hNotHeap => by
             dsimp only; rw [hSrcEq]
             exact writeMemLE_eq_of_mem_eq (hc.memLowEq a hNotSec hNotHeap)
           heapWipedOk := fun _ _ h => by simp at h
           stackWipedOk := fun _ h => by simp at h
           stackPtrsOk := fun _ _ h => by simp at h
+          objPtrSlotsOk := fun _ _ h => by simp at h
+          stackWipeOk := fun _ h => by simp at h
         }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
@@ -2181,7 +2677,7 @@ theorem step_sound
       | heapObj _ _ | globalPtr | unknown => trivial
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, hSpEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       cases hspP : abs.regPtr .rsp with
       | spOff off =>
         simp only [hspP] at hRspSafe
@@ -2214,6 +2710,7 @@ theorem step_sound
               simp only [hb, Bool.false_eq_true, ↓reduceIte] at hz
               rw [writeRegW_other hr, writeRegW_other hr]; exact hc.regZeroOk r hz
           flagsEq := hc.flagsEq
+          cfEq := hc.cfEq
           memLowEq := fun a hNotSec hNotHeap => by
             cases hvt : loadMemTaint abs addr .w64 with
             | pub =>
@@ -2338,9 +2835,42 @@ theorem step_sound
                   · exact hdisj (o, p) htail
                 · simp only [hne, Bool.false_eq_true, ↓reduceIte] at hmem
                   exact hdisj (o, p) hmem
-              | heapObj _ _ | globalPtr | unknown =>
+              | heapObj id ho =>
+                cases ho with
+                | none =>
+                  simp only [hr, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hmem
+                  exact hdisj (o, p) hmem
+                | some aoff =>
+                  simp only [hr] at hmem
+                  by_cases hcon : abs.objPtrSlots.contains (id, aoff) = true
+                  · simp only [hcon, ↓reduceIte, bne_iff_ne, ne_eq, reduceCtorEq, not_false_eq_true] at hmem
+                    rcases List.mem_cons.mp hmem with hhead | htail
+                    · injection hhead with hOffEq hPEq
+                      subst hOffEq; subst hPEq
+                      refine ⟨hRspSafe, ?_⟩
+                      rw [← hSp2', readMemLE_writeMemLE_same_w64, readMemLE_writeMemLE_same_w64]
+                      exact hValEq hvt
+                    · exact hdisj (o, p) htail
+                  · simp only [hcon, Bool.false_eq_true, ↓reduceIte, bne_self_eq_false] at hmem
+                    exact hdisj (o, p) hmem
+              | globalPtr | unknown =>
                 simp only [hr, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hmem
                 exact hdisj (o, p) hmem
+          objPtrSlotsOk := fun id o hmem i hi => by
+            simp only [setReg] at hmem
+            have ⟨hHeap, hmEq⟩ := hc.objPtrSlotsOk id o hmem i hi
+            rcases hHeap with ⟨o2, h0, hlt, hEq2⟩
+            have hNT : ∀ j, j < OpWidth.w64.byteSize → L.heapBase id + BitVec.ofInt 64 (o + Int.ofNat i) ≠ (s₂.regs .rsp - 8#64) + BitVec.ofNat 64 j := by
+              intro j hj
+              have hIn := hRspSafe j hj
+              have hStep : (s₂.regs .rsp - 8#64) + BitVec.ofNat 64 j =
+                           L.sp0 + BitVec.ofInt 64 (off - 8 + Int.ofNat j) := by
+                rw [hSp2', ofInt_add, ofInt_ofNat, BitVec.add_assoc]
+              rw [hStep, hEq2]
+              exact (L.stackHeapDisjoint id (off - 8 + Int.ofNat j) o2 hIn.1 hIn.2 h0 hlt).symm
+            exact ⟨⟨o2, h0, hlt, hEq2⟩,
+                   by dsimp only; rw [writeMemLE_other (w := .w64) hNT, writeMemLE_other (w := .w64) hNT]; exact hmEq⟩
+          stackWipeOk := fun _ h => by simp at h
         }
       | heapObj _ _ | globalPtr | unknown =>
         have hValPub : loadMemTaint abs addr .w64 = .pub := by
@@ -2371,6 +2901,7 @@ theorem step_sound
               simp only [hb, Bool.false_eq_true, ↓reduceIte] at hz
               rw [writeRegW_other hr, writeRegW_other hr]; exact hc.regZeroOk r hz
           flagsEq := hc.flagsEq
+          cfEq := hc.cfEq
           memLowEq := fun a hNotSec hNotHeap => by
             have hVEq' : readMemLE s₁.mem (evalMemAddr s₂.regs di.nextPc addr) .w64 =
                          readMemLE s₂.mem (evalMemAddr s₂.regs di.nextPc addr) .w64 := hValEq hValPub
@@ -2379,6 +2910,8 @@ theorem step_sound
           heapWipedOk := fun _ _ h => by simp at h
           stackWipedOk := fun _ h => by simp at h
           stackPtrsOk := fun _ _ h => by simp at h
+          objPtrSlotsOk := fun _ _ h => by simp at h
+          stackWipeOk := fun _ h => by simp at h
         }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
@@ -2391,7 +2924,7 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hSpEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       have hPopVal :
           (match abs.regPtr .rsp with | .spOff off => stackBytesTaint abs off .w64 | _ => .sec) = .pub →
           readMemLE s₁.mem (s₂.regs .rsp) .w64 = readMemLE s₂.mem (s₂.regs .rsp) .w64 := by
@@ -2483,10 +3016,37 @@ theorem step_sound
               simp only [hbs, Bool.false_eq_true, ↓reduceIte] at hz
               rw [writeRegW_other hrs, writeRegW_other hrs]; exact hc.regZeroOk r hz
         flagsEq := hc.flagsEq
+        cfEq := hc.cfEq
         memLowEq := hc.memLowEq
         heapWipedOk := hc.heapWipedOk
         stackWipedOk := hc.stackWipedOk
         stackPtrsOk := hc.stackPtrsOk
+        objPtrSlotsOk := hc.objPtrSlotsOk
+        stackWipeOk := fun sw hsw => by
+          simp only [setReg] at hsw
+          cases hcur : abs.stackWipe with
+          | none => simp [killWipeOnReg, hcur] at hsw
+          | some s =>
+            simp only [killWipeOnReg, hcur] at hsw
+            cases hsp : (s.ptrReg == .rsp) with
+            | true => simp [hsp] at hsw
+            | false =>
+              simp only [hsp, Bool.false_eq_true, ↓reduceIte] at hsw
+              cases hdst : (s.ptrReg == dst) with
+              | true => simp [hdst] at hsw
+              | false =>
+                simp only [hdst, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hsw
+                subst hsw
+                have hne1 : s.ptrReg ≠ .rsp := fun h => by rw [beq_iff_eq.mpr h] at hsp; contradiction
+                have hne2 : s.ptrReg ≠ dst := fun h => by rw [beq_iff_eq.mpr h] at hdst; contradiction
+                rcases hc.stackWipeOk s hcur with ⟨k, hR1, hR2, hIn, hMem, hZf⟩
+                refine ⟨k, ?_, ?_, hIn, hMem, ?_⟩
+                · dsimp only; rw [writeRegW_other hne2, writeRegW_other hne1]; exact hR1
+                · dsimp only; rw [writeRegW_other hne2, writeRegW_other hne1]; exact hR2
+                · intro endOff hEo
+                  dsimp only
+                  rw [writeRegW_other hne2, writeRegW_other hne1, writeRegW_other hne2, writeRegW_other hne1]
+                  exact hZf endOff hEo
       }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
@@ -2494,7 +3054,7 @@ theorem step_sound
   | aluRR op w dst src =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       by_cases hself : (dst == src && (op == .xor_ || op == .sub) && w.overwritesFullReg) = true
       · simp only [hself, ↓reduceIte]
         simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hself
@@ -2537,10 +3097,13 @@ theorem step_sound
               simp only [hb, Bool.false_eq_true, ↓reduceIte] at hz
               rw [writeRegW_other hr, writeRegW_other hr]; exact hc.regZeroOk r hz
           flagsEq := fun _ => rfl
+          cfEq := fun _ => rfl
           memLowEq := hc.memLowEq
           heapWipedOk := hc.heapWipedOk
           stackWipedOk := hc.stackWipedOk
           stackPtrsOk := hc.stackPtrsOk
+          objPtrSlotsOk := hc.objPtrSlotsOk
+          stackWipeOk := stackWipeCompat_killReg_clearCmp hc
         }
       · have hselfF : (dst == src && (op == .xor_ || op == .sub) && w.overwritesFullReg) = false :=
           Bool.eq_false_iff.mpr hself
@@ -2568,9 +3131,10 @@ theorem step_sound
     · intro h; simp at h
     · intro _ h; simp at h
   | aluRI op w dst imm =>
+    simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       by_cases handZ : (op == .and_ && (imm &&& widthMask w) == 0#64 && w.overwritesFullReg) = true
       · simp only [handZ, ↓reduceIte]
         simp only [Bool.and_eq_true, beq_iff_eq] at handZ
@@ -2602,10 +3166,13 @@ theorem step_sound
               simp only [hb, Bool.false_eq_true, ↓reduceIte] at hz
               rw [writeRegW_other hr, writeRegW_other hr]; exact hc.regZeroOk r hz
           flagsEq := fun _ => rfl
+          cfEq := fun _ => rfl
           memLowEq := hc.memLowEq
           heapWipedOk := hc.heapWipedOk
           stackWipedOk := hc.stackWipedOk
           stackPtrsOk := hc.stackPtrsOk
+          objPtrSlotsOk := hc.objPtrSlotsOk
+          stackWipeOk := stackWipeCompat_killReg_clearCmp hc
         }
       · have handZF : (op == .and_ && (imm &&& widthMask w) == 0#64 && w.overwritesFullReg) = false :=
           Bool.eq_false_iff.mpr handZ
@@ -2618,35 +3185,80 @@ theorem step_sound
           simp only [taint_join_eq_pub] at hpub
           exact evalAlu_eq_of_eq (readRegW_eq (hc.regEq dst hpub.1)) rfl
             (fun hrc => by simp [hrc] at hpub; exact hc.flagsEq hpub.2)
-        exact relCompat_updateRegs hc
+        exact relCompat_updateRegs_full hc
           (fun hpub => congrArg Prod.fst (hEqAlu hpub))
           (fun hw64 hpub => by
             subst hw64
             simp only [writeRegTaint, OpWidth.overwritesFullReg, ↓reduceIte] at hpub
-            have hres := congrArg Prod.fst (hEqAlu hpub)
             have hmask : ∀ x : BitVec 64, x &&& widthMask .w64 = x := fun x => by
               have : widthMask .w64 = BitVec.allOnes 64 := rfl
               rw [this, BitVec.and_allOnes]
             have hpOk := hc.regPtrOk dst
             simp only [beq_self_eq_true, hpub, Bool.and_self, ↓reduceIte]
-            cases op <;> cases hdp : abs.regPtr dst <;>
-              simp [hdp, ptrCompat, evalAlu, readRegW, hmask] at hpOk ⊢
-            · rw [hpOk.1, hpOk.2, ofInt_add, ofInt_toInt, BitVec.add_assoc]; exact ⟨rfl, rfl⟩
-            · rename_i id o
-              cases o with
-              | none => simp [hpOk]
-              | some off =>
-                dsimp only at hpOk ⊢
+            cases op with
+            | add =>
+              cases hdp : abs.regPtr dst with
+              | spOff off =>
+                rw [hdp] at hpOk; simp only [ptrCompat, evalAlu, readRegW, hmask] at hpOk ⊢
                 rw [hpOk.1, hpOk.2, ofInt_add, ofInt_toInt, BitVec.add_assoc]; exact ⟨rfl, rfl⟩
-            · rw [hpOk.1, hpOk.2, ofInt_sub, ofInt_toInt, bv_add_sub_assoc]; exact ⟨rfl, rfl⟩
-            · rename_i id o
-              cases o with
-              | none => simp [hpOk]
-              | some off =>
-                dsimp only at hpOk ⊢
-                rw [hpOk.1, hpOk.2, ofInt_sub, ofInt_toInt, bv_add_sub_assoc]; exact ⟨rfl, rfl⟩)
+              | heapObj id o =>
+                rw [hdp] at hpOk
+                cases o with
+                | none =>
+                  simp only [ptrCompat, evalAlu, readRegW, hmask] at hpOk ⊢
+                  rw [hpOk]
+                | some off =>
+                  simp only [ptrCompat, evalAlu, readRegW, hmask] at hpOk ⊢
+                  rw [hpOk.1, hpOk.2, ofInt_add, ofInt_toInt, BitVec.add_assoc]; exact ⟨rfl, rfl⟩
+              | globalPtr | unknown => simp [ptrCompat]
+            | sub =>
+              cases hdp : abs.regPtr dst with
+              | spOff off =>
+                rw [hdp] at hpOk; simp only [ptrCompat, evalAlu, readRegW, hmask] at hpOk ⊢
+                rw [hpOk.1, hpOk.2, ofInt_sub, ofInt_toInt, bv_add_sub_assoc]; exact ⟨rfl, rfl⟩
+              | heapObj id o =>
+                rw [hdp] at hpOk
+                cases o with
+                | none =>
+                  simp only [ptrCompat, evalAlu, readRegW, hmask] at hpOk ⊢
+                  rw [hpOk]
+                | some off =>
+                  simp only [ptrCompat, evalAlu, readRegW, hmask] at hpOk ⊢
+                  rw [hpOk.1, hpOk.2, ofInt_sub, ofInt_toInt, bv_add_sub_assoc]; exact ⟨rfl, rfl⟩
+              | globalPtr | unknown => simp [ptrCompat]
+            | adc | sbb | and_ | or_ | xor_ =>
+              cases abs.regPtr dst <;> simp [ptrCompat])
           (fun _ _ hz => by contradiction)
           (fun hpub => congrArg Prod.snd (hEqAlu hpub))
+          (fun hpub => congrArg RFlags.cf (congrArg Prod.snd (hEqAlu hpub)))
+          (fun sw' hsw' => by
+            cases hcur : abs.stackWipe with
+            | none => simp [hcur] at hsw'
+            | some sw =>
+              simp only [hcur] at hsw' hSafe
+              by_cases hcond : (op == .add && w == .w64 && imm == 8#64 && sw.ptrReg == dst && sw.stepDone) = true
+              · simp only [hcond, ↓reduceIte, Option.some.injEq] at hsw'
+                subst hsw'
+                simp only [hcond, ↓reduceIte] at hSafe
+                simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+                rcases hcond with ⟨⟨⟨⟨hop, hw64⟩, himm⟩, hreg⟩, hStepT⟩
+                subst hop; subst hw64; subst himm; subst hreg
+                rcases hc.stackWipeOk sw hcur with ⟨k, hR1, hR2, hInCur, hMemPrev, _⟩
+                have hmask : ∀ x : BitVec 64, x &&& widthMask .w64 = x := fun x => by
+                  have : widthMask .w64 = BitVec.allOnes 64 := rfl
+                  rw [this, BitVec.and_allOnes]
+                have hOffNext : sw.startOff + Int.ofNat (8 * (k + 1)) = sw.startOff + Int.ofNat (8 * k) + 8 := by
+                  simp only [Nat.mul_add, Nat.mul_one, Int.ofNat_eq_natCast, Int.natCast_add]; omega
+                refine ⟨k + 1, ?_, ?_, ?_, ?_, fun _ h => by simp at h⟩
+                · simp only [writeRegW_same_64, evalAlu, readRegW, hmask, hR1, hOffNext, ofInt_add, BitVec.add_assoc]; rfl
+                · simp only [writeRegW_same_64, evalAlu, readRegW, hmask, hR2, hOffNext, ofInt_add, BitVec.add_assoc]; rfl
+                · rw [hOffNext]; exact hSafe (sw.startOff + Int.ofNat (8 * k)) hR1
+                · intro o hlo hhi
+                  simp only [Bool.false_eq_true, ↓reduceIte, Int.add_zero] at hhi
+                  rw [hOffNext] at hhi
+                  exact hMemPrev o hlo (by simp [hStepT]; exact hhi)
+              · simp only [hcond, Bool.false_eq_true, ↓reduceIte] at hsw'
+                exact stackWipeCompat_killReg_clearCmp hc sw' hsw')
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -2657,7 +3269,7 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       have hEqAlu :
           Taint.join (abs.regTaint dst) (Taint.join (loadMemTaint abs addr w) (if op.readsCarry then abs.flagsTaint else .pub)) = .pub →
           evalAlu op w (readRegW s₁.regs w dst) (readMemLE s₁.mem (evalMemAddr s₂.regs di.nextPc addr) w) s₁.flags =
@@ -2684,7 +3296,7 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       have hEqAlu :
           Taint.join (loadMemTaint abs addr w) (Taint.join (abs.regTaint src) (if op.readsCarry then abs.flagsTaint else .pub)) = .pub →
           evalAlu op w (readMemLE s₁.mem (evalMemAddr s₂.regs di.nextPc addr) w) (readRegW s₁.regs w src) s₁.flags =
@@ -2710,7 +3322,7 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       have hEqAlu :
           Taint.join (loadMemTaint abs addr w) (if op.readsCarry then abs.flagsTaint else .pub) = .pub →
           evalAlu op w (readMemLE s₁.mem (evalMemAddr s₂.regs di.nextPc addr) w) imm s₁.flags =
@@ -2729,8 +3341,8 @@ theorem step_sound
   | unaryR op w dst =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_updateRegs_full hc
         (fun hd => by
           have hr := readRegW_eq (w := w) (hc.regEq dst hd)
           cases op <;> simp [evalUnary, evalAlu, hr])
@@ -2747,6 +3359,26 @@ theorem step_sound
             have hr := readRegW_eq (w := w) (hc.regEq dst hfl.1)
             have hf := hc.flagsEq hfl.2
             simp [evalUnary, evalAlu, hr, hf])
+        (fun hcf => by
+          cases op with
+          | not_ => simp [evalUnary]; exact hc.cfEq hcf
+          | neg =>
+            have hr := readRegW_eq (w := w) (hc.regEq dst hcf)
+            simp [evalUnary, hr]
+          | inc | dec =>
+            simp [evalUnary]; exact hc.cfEq hcf)
+        (fun sw hsw => by
+          cases op with
+          | not_ =>
+            have hsw' : killWipeOnReg abs.stackWipe dst = some sw := by
+              simp only [setRegW, setReg] at hsw
+              exact hsw
+            exact stackWipeCompat_killReg hc (by simp [evalUnary]) sw hsw'
+          | neg | inc | dec =>
+            have hsw' : clearWipeCmp (killWipeOnReg abs.stackWipe dst) = some sw := by
+              simp only [setRegW, setReg] at hsw
+              exact hsw
+            exact stackWipeCompat_killReg_clearCmp hc sw hsw')
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -2758,8 +3390,8 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_storeMem hc hpub htrk hSafe
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_storeMem_ptr_full hc hpub htrk hSafe
         (fun hp => by
           have hm := loadMemLE_eq_of_pub hc hWin hpub hSafe hp
           cases op <;> simp [evalUnary, evalAlu, hm])
@@ -2775,14 +3407,23 @@ theorem step_sound
             have hm := loadMemLE_eq_of_pub hc hWin hpub hSafe hfl.1
             have hf := hc.flagsEq hfl.2
             simp [evalUnary, evalAlu, hm, hf])
+        (fun hcf => by
+          cases op with
+          | not_ => simp [evalUnary]; exact hc.cfEq hcf
+          | neg =>
+            have hm := loadMemLE_eq_of_pub hc hWin hpub hSafe hcf
+            simp [evalUnary, hm]
+          | inc | dec =>
+            simp [evalUnary]; exact hc.cfEq hcf)
+        .unknown (fun _ _ => trivial)
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
   | imulRR w dst src =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_updateRegs_full hc
         (fun hp => by
           simp only [taint_join_eq_pub] at hp
           simp [evalImul, readRegW_eq (hc.regEq dst hp.1), readRegW_eq (hc.regEq src hp.2)])
@@ -2792,6 +3433,10 @@ theorem step_sound
           simp only [taint_join_eq_pub] at hp
           simp [evalImul, hc.flagsEq hp.1, readRegW_eq (hc.regEq dst hp.2.1),
                 readRegW_eq (hc.regEq src hp.2.2)])
+        (fun hp => by
+          simp only [taint_join_eq_pub] at hp
+          simp [evalImul, readRegW_eq (hc.regEq dst hp.1), readRegW_eq (hc.regEq src hp.2)])
+        (stackWipeCompat_killReg_clearCmp hc)
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -2802,8 +3447,8 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_updateRegs_full hc
         (fun hp => by
           simp only [taint_join_eq_pub] at hp
           simp [evalImul, readRegW_eq (hc.regEq dst hp.1),
@@ -2814,20 +3459,27 @@ theorem step_sound
           simp only [taint_join_eq_pub] at hp
           simp [evalImul, hc.flagsEq hp.1, readRegW_eq (hc.regEq dst hp.2.1),
                 loadMemLE_eq_of_pub hc hWin hpub hSafe hp.2.2])
+        (fun hp => by
+          simp only [taint_join_eq_pub] at hp
+          simp [evalImul, readRegW_eq (hc.regEq dst hp.1),
+                loadMemLE_eq_of_pub hc hWin hpub hSafe hp.2])
+        (stackWipeCompat_killReg_clearCmp hc)
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
   | imulRRI w dst src imm =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_updateRegs_full hc
         (fun hp => by simp [evalImul, readRegW_eq (hc.regEq src hp)])
         (fun _ _ => trivial)
         (fun _ _ hz => by contradiction)
         (fun hp => by
           simp only [taint_join_eq_pub] at hp
           simp [evalImul, hc.flagsEq hp.1, readRegW_eq (hc.regEq src hp.2)])
+        (fun hp => by simp [evalImul, readRegW_eq (hc.regEq src hp)])
+        (stackWipeCompat_killReg_clearCmp hc)
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -2838,14 +3490,16 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_updateRegs_full hc
         (fun hp => by simp [evalImul, loadMemLE_eq_of_pub hc hWin hpub hSafe hp])
         (fun _ _ => trivial)
         (fun _ _ hz => by contradiction)
         (fun hp => by
           simp only [taint_join_eq_pub] at hp
           simp [evalImul, hc.flagsEq hp.1, loadMemLE_eq_of_pub hc hWin hpub hSafe hp.2])
+        (fun hp => by simp [evalImul, loadMemLE_eq_of_pub hc hWin hpub hSafe hp])
+        (stackWipeCompat_killReg_clearCmp hc)
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -2854,8 +3508,8 @@ theorem step_sound
     cases w with
     | w8 =>
       refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-      · simp only [stepAbs, hins]
-        exact relCompat_updateRegs hc
+      · simp only [stepAbsEdge, stepAbs, hins]
+        exact relCompat_updateRegs_full hc
           (fun hp => by
             simp only [taint_join_eq_pub] at hp
             rw [readRegW_eq (hc.regEq .rax hp.1), readRegW_eq (hc.regEq src hp.2)])
@@ -2865,25 +3519,27 @@ theorem step_sound
             simp only [taint_join_eq_pub] at hp
             rw [hc.flagsEq hp.1, readRegW_eq (hc.regEq .rax hp.2.1),
                 readRegW_eq (hc.regEq src hp.2.2)])
+          (fun hp => by
+            simp only [taint_join_eq_pub] at hp
+            rw [readRegW_eq (hc.regEq .rax hp.1), readRegW_eq (hc.regEq src hp.2)])
+          (stackWipeCompat_killReg_clearCmp hc)
       · intro _; simp [succPcs, hins]
       · intro h; simp at h
       · intro _ h; simp at h
     | w16 =>
       refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-      · simp only [stepAbs, hins]
-        have hc1 := relCompat_updateRegs hc (npc := di.nextPc) (w := .w16) (r := .rax)
+      · simp only [stepAbsEdge, stepAbs, hins]
+        have hc1 := relCompat_updateRegs_keepFlags hc (npc := di.nextPc) (w := .w16) (r := .rax)
           (valT := Taint.join (abs.regTaint .rax) (abs.regTaint src))
           (p := .unknown) (z := false)
           (v₁ := readRegW s₁.regs .w16 .rax * readRegW s₁.regs .w16 src &&& 0xffff#64)
           (v₂ := readRegW s₂.regs .w16 .rax * readRegW s₂.regs .w16 src &&& 0xffff#64)
-          (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
           (fun hp => by
             simp only [taint_join_eq_pub] at hp
             rw [readRegW_eq (hc.regEq .rax hp.1), readRegW_eq (hc.regEq src hp.2)])
           (fun _ _ => trivial)
           (fun _ _ hz => by contradiction)
-          hc.flagsEq
-        exact relCompat_updateRegs hc1 (w := .w16) (r := .rdx)
+        exact relCompat_updateRegs_full hc1 (w := .w16) (r := .rdx)
           (valT := Taint.join (abs.regTaint .rax) (abs.regTaint src))
           (p := .unknown) (z := false)
           (fun hp => by
@@ -2895,25 +3551,27 @@ theorem step_sound
             simp only [taint_join_eq_pub] at hp
             rw [hc.flagsEq hp.1, readRegW_eq (hc.regEq .rax hp.2.1),
                 readRegW_eq (hc.regEq src hp.2.2)])
+          (fun hp => by
+            simp only [taint_join_eq_pub] at hp
+            rw [readRegW_eq (hc.regEq .rax hp.1), readRegW_eq (hc.regEq src hp.2)])
+          (stackWipeCompat_killReg_clearCmp hc1)
       · intro _; simp [succPcs, hins]
       · intro h; simp at h
       · intro _ h; simp at h
     | w32 =>
       refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-      · simp only [stepAbs, hins]
-        have hc1 := relCompat_updateRegs hc (npc := di.nextPc) (w := .w32) (r := .rax)
+      · simp only [stepAbsEdge, stepAbs, hins]
+        have hc1 := relCompat_updateRegs_keepFlags hc (npc := di.nextPc) (w := .w32) (r := .rax)
           (valT := Taint.join (abs.regTaint .rax) (abs.regTaint src))
           (p := .unknown) (z := false)
           (v₁ := readRegW s₁.regs .w32 .rax * readRegW s₁.regs .w32 src &&& 0xffffffff#64)
           (v₂ := readRegW s₂.regs .w32 .rax * readRegW s₂.regs .w32 src &&& 0xffffffff#64)
-          (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
           (fun hp => by
             simp only [taint_join_eq_pub] at hp
             rw [readRegW_eq (hc.regEq .rax hp.1), readRegW_eq (hc.regEq src hp.2)])
           (fun _ _ => trivial)
           (fun _ _ hz => by contradiction)
-          hc.flagsEq
-        exact relCompat_updateRegs hc1 (w := .w32) (r := .rdx)
+        exact relCompat_updateRegs_full hc1 (w := .w32) (r := .rdx)
           (valT := Taint.join (abs.regTaint .rax) (abs.regTaint src))
           (p := .unknown) (z := false)
           (fun hp => by
@@ -2925,25 +3583,27 @@ theorem step_sound
             simp only [taint_join_eq_pub] at hp
             rw [hc.flagsEq hp.1, readRegW_eq (hc.regEq .rax hp.2.1),
                 readRegW_eq (hc.regEq src hp.2.2)])
+          (fun hp => by
+            simp only [taint_join_eq_pub] at hp
+            rw [readRegW_eq (hc.regEq .rax hp.1), readRegW_eq (hc.regEq src hp.2)])
+          (stackWipeCompat_killReg_clearCmp hc1)
       · intro _; simp [succPcs, hins]
       · intro h; simp at h
       · intro _ h; simp at h
     | w64 =>
       refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-      · simp only [stepAbs, hins]
-        have hc1 := relCompat_updateRegs hc (npc := di.nextPc) (w := .w64) (r := .rax)
+      · simp only [stepAbsEdge, stepAbs, hins]
+        have hc1 := relCompat_updateRegs_keepFlags hc (npc := di.nextPc) (w := .w64) (r := .rax)
           (valT := Taint.join (abs.regTaint .rax) (abs.regTaint src))
           (p := .unknown) (z := false)
           (v₁ := ((readRegW s₁.regs .w64 .rax).zeroExtend 128 * (readRegW s₁.regs .w64 src).zeroExtend 128).truncate 64)
           (v₂ := ((readRegW s₂.regs .w64 .rax).zeroExtend 128 * (readRegW s₂.regs .w64 src).zeroExtend 128).truncate 64)
-          (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
           (fun hp => by
             simp only [taint_join_eq_pub] at hp
             rw [readRegW_eq (hc.regEq .rax hp.1), readRegW_eq (hc.regEq src hp.2)])
           (fun _ _ => trivial)
           (fun _ _ hz => by contradiction)
-          hc.flagsEq
-        exact relCompat_updateRegs hc1 (w := .w64) (r := .rdx)
+        exact relCompat_updateRegs_full hc1 (w := .w64) (r := .rdx)
           (valT := Taint.join (abs.regTaint .rax) (abs.regTaint src))
           (p := .unknown) (z := false)
           (fun hp => by
@@ -2955,49 +3615,58 @@ theorem step_sound
             simp only [taint_join_eq_pub] at hp
             rw [hc.flagsEq hp.1, readRegW_eq (hc.regEq .rax hp.2.1),
                 readRegW_eq (hc.regEq src hp.2.2)])
+          (fun hp => by
+            simp only [taint_join_eq_pub] at hp
+            rw [readRegW_eq (hc.regEq .rax hp.1), readRegW_eq (hc.regEq src hp.2)])
+          (stackWipeCompat_killReg_clearCmp hc1)
       · intro _; simp [succPcs, hins]
       · intro h; simp at h
       · intro _ h; simp at h
   | bswap w dst =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
-        (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_updateRegs_keepFlags hc
         (fun hpub => by rw [readRegW_eq (hc.regEq dst hpub)])
         (fun _ _ => trivial)
         (fun _ _ hz => by
           have ⟨h1, h2⟩ := hc.regZeroOk dst hz
           have hbs : evalBswap w 0#64 = 0#64 := by cases w <;> decide
           simp [readRegW, h1, h2, hbs])
-        hc.flagsEq
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
   | btRI w src bit =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       exact { hc with
         pcEq := rfl
         haltedEq := rfl
         flagsEq := fun hp => by
           simp only [taint_join_eq_pub] at hp
-          rw [hc.flagsEq hp.1, readRegW_eq (hc.regEq src hp.2)] }
+          rw [hc.flagsEq hp.1, readRegW_eq (hc.regEq src hp.2)]
+        cfEq := fun hp => by
+          simp only [readRegW_eq (hc.regEq src hp)]
+        stackWipeOk := hc.stackWipeOk }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
   | btRR w src bitReg =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       exact { hc with
         pcEq := rfl
         haltedEq := rfl
         flagsEq := fun hp => by
           simp only [taint_join_eq_pub] at hp
           rw [hc.flagsEq hp.1, readRegW_eq (hc.regEq src hp.2.1),
-              readRegW_eq (hc.regEq bitReg hp.2.2)] }
+              readRegW_eq (hc.regEq bitReg hp.2.2)]
+        cfEq := fun hp => by
+          simp only [taint_join_eq_pub] at hp
+          simp only [readRegW_eq (hc.regEq src hp.1), readRegW_eq (hc.regEq bitReg hp.2)]
+        stackWipeOk := hc.stackWipeOk }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -3007,8 +3676,8 @@ theorem step_sound
     | imm n =>
       simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
       refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-      · simp only [stepAbs, hins]
-        exact relCompat_updateRegs hc
+      · simp only [stepAbsEdge, stepAbs, hins]
+        exact relCompat_updateRegs_full hc
           (fun hp => by
             simp only [taint_join_eq_pub] at hp
             exact evalShift_fst_eq op w _ _ _ s₁.flags s₂.flags (readRegW_eq (w := w) (hc.regEq dst hp.1)))
@@ -3017,6 +3686,11 @@ theorem step_sound
           (fun hp => by
             simp only [taint_join_eq_pub] at hp
             rw [hc.flagsEq hp.1, readRegW_eq (w := w) (hc.regEq dst hp.2.1)])
+          (fun hp => by
+            simp only [taint_join_eq_pub] at hp
+            exact evalShift_cf_eq op w _ _ n s₁.flags s₂.flags
+              (readRegW_eq (w := w) (hc.regEq dst hp.2.1)) (hc.cfEq hp.1))
+          (stackWipeCompat_killReg_clearCmp hc)
       · intro _; simp [succPcs, hins]
       · intro h; simp at h
       · intro _ h; simp at h
@@ -3026,8 +3700,8 @@ theorem step_sound
       have hrcxEq := hc.regEq .rcx hrcx
       simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hrcxEq, Bool.false_eq_true, ↓reduceIte]
       refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-      · simp only [stepAbs, hins]
-        exact relCompat_updateRegs hc
+      · simp only [stepAbsEdge, stepAbs, hins]
+        exact relCompat_updateRegs_full hc
           (fun hp => by
             simp only [taint_join_eq_pub] at hp
             exact evalShift_fst_eq op w _ _ _ s₁.flags s₂.flags (readRegW_eq (w := w) (hc.regEq dst hp.1)))
@@ -3036,6 +3710,11 @@ theorem step_sound
           (fun hp => by
             simp only [taint_join_eq_pub] at hp
             rw [hc.flagsEq hp.1, readRegW_eq (w := w) (hc.regEq dst hp.2.1)])
+          (fun hp => by
+            simp only [taint_join_eq_pub] at hp
+            exact evalShift_cf_eq op w _ _ _ s₁.flags s₂.flags
+              (readRegW_eq (w := w) (hc.regEq dst hp.2.1)) (hc.cfEq hp.1))
+          (stackWipeCompat_killReg_clearCmp hc)
       · intro _; simp [succPcs, hins]
       · intro h; simp at h
       · intro _ h; simp at h
@@ -3060,8 +3739,8 @@ theorem step_sound
     | imm n =>
       simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
       refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-      · simp only [stepAbs, hins]
-        exact relCompat_updateRegs hc
+      · simp only [stepAbsEdge, stepAbs, hins]
+        exact relCompat_updateRegs_full hc
           (fun hp => hEqSD n hp)
           (fun _ _ => trivial)
           (fun _ _ hz => by contradiction)
@@ -3069,6 +3748,12 @@ theorem step_sound
             simp only [taint_join_eq_pub] at hp
             rw [hc.flagsEq hp.1, readRegW_eq (w := w) (hc.regEq dst hp.2.1),
                 readRegW_eq (w := w) (hc.regEq src hp.2.2.1)])
+          (fun hp => by
+            simp only [taint_join_eq_pub] at hp
+            exact evalShiftDouble_cf_eq left w _ _ _ _ n s₁.flags s₂.flags
+              (readRegW_eq (w := w) (hc.regEq dst hp.2.1))
+              (readRegW_eq (w := w) (hc.regEq src hp.2.2.1)) (hc.cfEq hp.1))
+          (stackWipeCompat_killReg_clearCmp hc)
       · intro _; simp [succPcs, hins]
       · intro h; simp at h
       · intro _ h; simp at h
@@ -3078,8 +3763,8 @@ theorem step_sound
       have hrcxEq := hc.regEq .rcx hrcx
       simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hrcxEq, Bool.false_eq_true, ↓reduceIte]
       refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-      · simp only [stepAbs, hins]
-        exact relCompat_updateRegs hc
+      · simp only [stepAbsEdge, stepAbs, hins]
+        exact relCompat_updateRegs_full hc
           (fun hp => hEqSD _ hp)
           (fun _ _ => trivial)
           (fun _ _ hz => by contradiction)
@@ -3087,33 +3772,103 @@ theorem step_sound
             simp only [taint_join_eq_pub] at hp
             rw [hc.flagsEq hp.1, readRegW_eq (w := w) (hc.regEq dst hp.2.1),
                 readRegW_eq (w := w) (hc.regEq src hp.2.2.1)])
+          (fun hp => by
+            simp only [taint_join_eq_pub] at hp
+            exact evalShiftDouble_cf_eq left w _ _ _ _ _ s₁.flags s₂.flags
+              (readRegW_eq (w := w) (hc.regEq dst hp.2.1))
+              (readRegW_eq (w := w) (hc.regEq src hp.2.2.1)) (hc.cfEq hp.1))
+          (stackWipeCompat_killReg_clearCmp hc)
       · intro _; simp [succPcs, hins]
       · intro h; simp at h
       · intro _ h; simp at h
   | cmpRR w lhs rhs =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact { hc with
+    · simp only [stepAbsEdge, stepAbs, hins]
+      have hFlEq : Taint.join (abs.regTaint lhs) (abs.regTaint rhs) = .pub →
+          (evalAlu .sub w (readRegW s₁.regs w lhs) (readRegW s₁.regs w rhs) s₁.flags).snd =
+          (evalAlu .sub w (readRegW s₂.regs w lhs) (readRegW s₂.regs w rhs) s₂.flags).snd := fun hp => by
+        simp only [taint_join_eq_pub] at hp
+        exact congrArg Prod.snd (evalAlu_eq_of_eq (op := .sub) (w := w)
+          (readRegW_eq (hc.regEq lhs hp.1)) (readRegW_eq (hc.regEq rhs hp.2)) (by simp [AluOp.readsCarry]))
+      refine { hc with
         pcEq := rfl
         haltedEq := rfl
-        flagsEq := fun hp => by
-          simp only [taint_join_eq_pub] at hp
-          exact congrArg Prod.snd (evalAlu_eq_of_eq (op := .sub) (w := w)
-            (readRegW_eq (hc.regEq lhs hp.1)) (readRegW_eq (hc.regEq rhs hp.2)) (by simp [AluOp.readsCarry])) }
+        flagsEq := hFlEq
+        cfEq := fun hp => congrArg RFlags.cf (hFlEq hp)
+        stackWipeOk := ?_ }
+      intro sw' hsw'
+      cases hcur : abs.stackWipe with
+      | none => simp [hcur] at hsw'
+      | some sw =>
+        simp only [hcur] at hsw'
+        rcases hc.stackWipeOk sw hcur with ⟨k, hR1, hR2, hIn, hMem, _⟩
+        by_cases hcond : (w == .w64 && !sw.stepDone) = true
+        · simp only [hcond, ↓reduceIte] at hsw'
+          simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+          have hw64 : w = .w64 := hcond.1
+          subst hw64
+          have hmask : ∀ x : BitVec 64, x &&& widthMask .w64 = x := fun x => by
+            have : widthMask .w64 = BitVec.allOnes 64 := rfl
+            rw [this, BitVec.and_allOnes]
+          by_cases hl : lhs == sw.ptrReg
+          · have hle : lhs = sw.ptrReg := eq_of_beq hl
+            subst hle
+            simp only [beq_self_eq_true, ↓reduceIte] at hsw'
+            cases hrp : abs.regPtr rhs with
+            | spOff endOff =>
+              simp only [hrp, Option.some.injEq] at hsw'
+              subst hsw'
+              have hrOk := hc.regPtrOk rhs; rw [hrp] at hrOk; simp only [ptrCompat] at hrOk
+              refine ⟨k, hR1, hR2, hIn, hMem, ?_⟩
+              intro eo hEo; injection hEo with hEoEq; subst hEoEq
+              simp [evalAlu, readRegW, hmask, hrOk.1, hrOk.2, bv64_sub_beq_zero]
+            | heapObj _ _ | globalPtr | unknown =>
+              simp only [hrp, Option.some.injEq] at hsw'
+              subst hsw'
+              exact ⟨k, hR1, hR2, hIn, hMem, fun _ h => by simp at h⟩
+          · simp only [hl, Bool.false_eq_true, ↓reduceIte] at hsw'
+            by_cases hr : rhs == sw.ptrReg
+            · have hre : rhs = sw.ptrReg := eq_of_beq hr
+              subst hre
+              simp only [beq_self_eq_true, ↓reduceIte] at hsw'
+              cases hlp : abs.regPtr lhs with
+              | spOff endOff =>
+                simp only [hlp, Option.some.injEq] at hsw'
+                subst hsw'
+                have hlOk := hc.regPtrOk lhs; rw [hlp] at hlOk; simp only [ptrCompat] at hlOk
+                refine ⟨k, hR1, hR2, hIn, hMem, ?_⟩
+                intro eo hEo; injection hEo with hEoEq; subst hEoEq
+                simp only [evalAlu, readRegW, hmask, hlOk.1, hlOk.2, bv64_sub_beq_zero]
+                exact ⟨bv64_beq_comm _ _, bv64_beq_comm _ _⟩
+              | heapObj _ _ | globalPtr | unknown =>
+                simp only [hlp, Option.some.injEq] at hsw'
+                subst hsw'
+                exact ⟨k, hR1, hR2, hIn, hMem, fun _ h => by simp at h⟩
+            · simp only [hr, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hsw'
+              subst hsw'
+              exact ⟨k, hR1, hR2, hIn, hMem, fun _ h => by simp at h⟩
+        · simp only [hcond, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hsw'
+          subst hsw'
+          exact ⟨k, hR1, hR2, hIn, hMem, fun _ h => by simp at h⟩
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
   | cmpRI w lhs imm =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
+      have hFlEq : abs.regTaint lhs = .pub →
+          (evalAlu .sub w (readRegW s₁.regs w lhs) imm s₁.flags).snd =
+          (evalAlu .sub w (readRegW s₂.regs w lhs) imm s₂.flags).snd := fun hp =>
+        congrArg Prod.snd (evalAlu_eq_of_eq (op := .sub) (w := w)
+          (readRegW_eq (hc.regEq lhs hp)) rfl (by simp [AluOp.readsCarry]))
       exact { hc with
         pcEq := rfl
         haltedEq := rfl
-        flagsEq := fun hp =>
-          congrArg Prod.snd (evalAlu_eq_of_eq (op := .sub) (w := w)
-            (readRegW_eq (hc.regEq lhs hp)) rfl (by simp [AluOp.readsCarry])) }
+        flagsEq := hFlEq
+        cfEq := fun hp => congrArg RFlags.cf (hFlEq hp)
+        stackWipeOk := stackWipeCompat_clearCmp hc }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -3124,15 +3879,20 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
+      have hFlEq : Taint.join (abs.regTaint lhs) (loadMemTaint abs addr w) = .pub →
+          (evalAlu .sub w (readRegW s₁.regs w lhs) (readMemLE s₁.mem (evalMemAddr s₂.regs di.nextPc addr) w) s₁.flags).snd =
+          (evalAlu .sub w (readRegW s₂.regs w lhs) (readMemLE s₂.mem (evalMemAddr s₂.regs di.nextPc addr) w) s₂.flags).snd := fun hp => by
+        simp only [taint_join_eq_pub] at hp
+        exact congrArg Prod.snd (evalAlu_eq_of_eq (op := .sub) (w := w)
+          (readRegW_eq (hc.regEq lhs hp.1)) (loadMemLE_eq_of_pub hc hWin hpub hSafe hp.2)
+          (by simp [AluOp.readsCarry]))
       exact { hc with
         pcEq := rfl
         haltedEq := rfl
-        flagsEq := fun hp => by
-          simp only [taint_join_eq_pub] at hp
-          exact congrArg Prod.snd (evalAlu_eq_of_eq (op := .sub) (w := w)
-            (readRegW_eq (hc.regEq lhs hp.1)) (loadMemLE_eq_of_pub hc hWin hpub hSafe hp.2)
-            (by simp [AluOp.readsCarry])) }
+        flagsEq := hFlEq
+        cfEq := fun hp => congrArg RFlags.cf (hFlEq hp)
+        stackWipeOk := stackWipeCompat_clearCmp hc }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -3143,15 +3903,20 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
+      have hFlEq : Taint.join (loadMemTaint abs addr w) (abs.regTaint rhs) = .pub →
+          (evalAlu .sub w (readMemLE s₁.mem (evalMemAddr s₂.regs di.nextPc addr) w) (readRegW s₁.regs w rhs) s₁.flags).snd =
+          (evalAlu .sub w (readMemLE s₂.mem (evalMemAddr s₂.regs di.nextPc addr) w) (readRegW s₂.regs w rhs) s₂.flags).snd := fun hp => by
+        simp only [taint_join_eq_pub] at hp
+        exact congrArg Prod.snd (evalAlu_eq_of_eq (op := .sub) (w := w)
+          (loadMemLE_eq_of_pub hc hWin hpub hSafe hp.1) (readRegW_eq (hc.regEq rhs hp.2))
+          (by simp [AluOp.readsCarry]))
       exact { hc with
         pcEq := rfl
         haltedEq := rfl
-        flagsEq := fun hp => by
-          simp only [taint_join_eq_pub] at hp
-          exact congrArg Prod.snd (evalAlu_eq_of_eq (op := .sub) (w := w)
-            (loadMemLE_eq_of_pub hc hWin hpub hSafe hp.1) (readRegW_eq (hc.regEq rhs hp.2))
-            (by simp [AluOp.readsCarry])) }
+        flagsEq := hFlEq
+        cfEq := fun hp => congrArg RFlags.cf (hFlEq hp)
+        stackWipeOk := stackWipeCompat_clearCmp hc }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -3162,41 +3927,56 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
+      have hFlEq : loadMemTaint abs addr w = .pub →
+          (evalAlu .sub w (readMemLE s₁.mem (evalMemAddr s₂.regs di.nextPc addr) w) imm s₁.flags).snd =
+          (evalAlu .sub w (readMemLE s₂.mem (evalMemAddr s₂.regs di.nextPc addr) w) imm s₂.flags).snd := fun hp =>
+        congrArg Prod.snd (evalAlu_eq_of_eq (op := .sub) (w := w)
+          (loadMemLE_eq_of_pub hc hWin hpub hSafe hp) rfl
+          (by simp [AluOp.readsCarry]))
       exact { hc with
         pcEq := rfl
         haltedEq := rfl
-        flagsEq := fun hp =>
-          congrArg Prod.snd (evalAlu_eq_of_eq (op := .sub) (w := w)
-            (loadMemLE_eq_of_pub hc hWin hpub hSafe hp) rfl
-            (by simp [AluOp.readsCarry])) }
+        flagsEq := hFlEq
+        cfEq := fun hp => congrArg RFlags.cf (hFlEq hp)
+        stackWipeOk := stackWipeCompat_clearCmp hc }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
   | testRR w lhs rhs =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
+      have hFlEq : Taint.join (abs.regTaint lhs) (abs.regTaint rhs) = .pub →
+          (evalAlu .and_ w (readRegW s₁.regs w lhs) (readRegW s₁.regs w rhs) s₁.flags).snd =
+          (evalAlu .and_ w (readRegW s₂.regs w lhs) (readRegW s₂.regs w rhs) s₂.flags).snd := fun hp => by
+        simp only [taint_join_eq_pub] at hp
+        exact congrArg Prod.snd (evalAlu_eq_of_eq (op := .and_) (w := w)
+          (readRegW_eq (hc.regEq lhs hp.1)) (readRegW_eq (hc.regEq rhs hp.2)) (by simp [AluOp.readsCarry]))
       exact { hc with
         pcEq := rfl
         haltedEq := rfl
-        flagsEq := fun hp => by
-          simp only [taint_join_eq_pub] at hp
-          exact congrArg Prod.snd (evalAlu_eq_of_eq (op := .and_) (w := w)
-            (readRegW_eq (hc.regEq lhs hp.1)) (readRegW_eq (hc.regEq rhs hp.2)) (by simp [AluOp.readsCarry])) }
+        flagsEq := hFlEq
+        cfEq := fun hp => congrArg RFlags.cf (hFlEq hp)
+        stackWipeOk := stackWipeCompat_clearCmp hc }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
   | testRI w lhs imm =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
+      have hFlEq : abs.regTaint lhs = .pub →
+          (evalAlu .and_ w (readRegW s₁.regs w lhs) imm s₁.flags).snd =
+          (evalAlu .and_ w (readRegW s₂.regs w lhs) imm s₂.flags).snd := fun hp =>
+        congrArg Prod.snd (evalAlu_eq_of_eq (op := .and_) (w := w)
+          (readRegW_eq (hc.regEq lhs hp)) rfl (by simp [AluOp.readsCarry]))
       exact { hc with
         pcEq := rfl
         haltedEq := rfl
-        flagsEq := fun hp =>
-          congrArg Prod.snd (evalAlu_eq_of_eq (op := .and_) (w := w)
-            (readRegW_eq (hc.regEq lhs hp)) rfl (by simp [AluOp.readsCarry])) }
+        flagsEq := hFlEq
+        cfEq := fun hp => congrArg RFlags.cf (hFlEq hp)
+        stackWipeOk := stackWipeCompat_clearCmp hc }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -3207,15 +3987,20 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
+      have hFlEq : Taint.join (loadMemTaint abs addr w) (abs.regTaint rhs) = .pub →
+          (evalAlu .and_ w (readMemLE s₁.mem (evalMemAddr s₂.regs di.nextPc addr) w) (readRegW s₁.regs w rhs) s₁.flags).snd =
+          (evalAlu .and_ w (readMemLE s₂.mem (evalMemAddr s₂.regs di.nextPc addr) w) (readRegW s₂.regs w rhs) s₂.flags).snd := fun hp => by
+        simp only [taint_join_eq_pub] at hp
+        exact congrArg Prod.snd (evalAlu_eq_of_eq (op := .and_) (w := w)
+          (loadMemLE_eq_of_pub hc hWin hpub hSafe hp.1) (readRegW_eq (hc.regEq rhs hp.2))
+          (by simp [AluOp.readsCarry]))
       exact { hc with
         pcEq := rfl
         haltedEq := rfl
-        flagsEq := fun hp => by
-          simp only [taint_join_eq_pub] at hp
-          exact congrArg Prod.snd (evalAlu_eq_of_eq (op := .and_) (w := w)
-            (loadMemLE_eq_of_pub hc hWin hpub hSafe hp.1) (readRegW_eq (hc.regEq rhs hp.2))
-            (by simp [AluOp.readsCarry])) }
+        flagsEq := hFlEq
+        cfEq := fun hp => congrArg RFlags.cf (hFlEq hp)
+        stackWipeOk := stackWipeCompat_clearCmp hc }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -3226,42 +4011,43 @@ theorem step_sound
     simp only [StepRegionSafe, hins] at hSafe
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
+      have hFlEq : loadMemTaint abs addr w = .pub →
+          (evalAlu .and_ w (readMemLE s₁.mem (evalMemAddr s₂.regs di.nextPc addr) w) imm s₁.flags).snd =
+          (evalAlu .and_ w (readMemLE s₂.mem (evalMemAddr s₂.regs di.nextPc addr) w) imm s₂.flags).snd := fun hp =>
+        congrArg Prod.snd (evalAlu_eq_of_eq (op := .and_) (w := w)
+          (loadMemLE_eq_of_pub hc hWin hpub hSafe hp) rfl (by simp [AluOp.readsCarry]))
       exact { hc with
         pcEq := rfl
         haltedEq := rfl
-        flagsEq := fun hp =>
-          congrArg Prod.snd (evalAlu_eq_of_eq (op := .and_) (w := w)
-            (loadMemLE_eq_of_pub hc hWin hpub hSafe hp) rfl (by simp [AluOp.readsCarry])) }
+        flagsEq := hFlEq
+        cfEq := fun hp => congrArg RFlags.cf (hFlEq hp)
+        stackWipeOk := stackWipeCompat_clearCmp hc }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
   | setcc cc dst =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
-        (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
-        (fun hp => by rw [hc.flagsEq hp])
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_updateRegs_keepFlags hc
+        (fun hp => by rw [evalCond_eq_of_condFlagsTaint hc cc hp])
         (fun hw _ => by contradiction)
         (fun hw _ _ => by simp [OpWidth.overwritesFullReg] at hw)
-        hc.flagsEq
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
   | cmovcc cc w dst src =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact relCompat_updateRegs hc
-        (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact relCompat_updateRegs_keepFlags hc
         (fun hp => by
           simp only [taint_join_eq_pub] at hp
-          rw [hc.flagsEq hp.1, readRegW_eq (hc.regEq dst hp.2.1),
+          rw [evalCond_eq_of_condFlagsTaint hc cc hp.1, readRegW_eq (hc.regEq dst hp.2.1),
               readRegW_eq (hc.regEq src hp.2.2)])
         (fun _ _ => trivial)
         (fun _ _ hz => by contradiction)
-        hc.flagsEq
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -3276,7 +4062,7 @@ theorem step_sound
         simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hProgFree, hProgSecretCallee,
                    hfo, htc, Option.map, hPcEq, Bool.false_eq_true, ↓reduceIte]
         refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-        · simp only [stepAbs, hins]; exact { hc with pcEq := rfl, haltedEq := rfl }
+        · simp only [stepAbsEdge, stepAbs, hins]; exact { hc with pcEq := rfl, haltedEq := rfl }
         · intro _; simp [succPcs, hins, hfree, htc]
         · intro h; simp at h
         · intro _ h; simp at h
@@ -3290,7 +4076,7 @@ theorem step_sound
         simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hProgFree, hProgSecretCallee,
                    hfo, htc, Option.map, hPcEq, Bool.false_eq_true, ↓reduceIte]
         refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-        · simp only [stepAbs, hins]; exact { hc with pcEq := rfl, haltedEq := rfl }
+        · simp only [stepAbsEdge, stepAbs, hins]; exact { hc with pcEq := rfl, haltedEq := rfl }
         · intro h; contradiction
         · intro _; dsimp only; exact stack_clean_memEq hc hEmptyStack
         · intro _ h; simp at h
@@ -3335,19 +4121,109 @@ theorem step_sound
         | false => simp [he] at hStackCheck
       simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hProgFree, hfo, Option.map, hRes1, hPcEq, hRes2, Bool.false_eq_true, ↓reduceIte]
       refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-      · simp only [stepAbs, hins]; exact { hc with pcEq := rfl, haltedEq := rfl }
+      · simp only [stepAbsEdge, stepAbs, hins]; exact { hc with pcEq := rfl, haltedEq := rfl }
       · intro h; contradiction
       · intro _; dsimp only; exact stack_clean_memEq hc hEmptyStack
       · intro res h; simp at h; exact h.symm
   | jccRel cc rel =>
     simp only [checkInstr, hins] at hCheck
-    have hFlPub : abs.flagsTaint = .pub := by
-      cases h : abs.flagsTaint <;> simp_all
-    have hFlEq := hc.flagsEq hFlPub
-    simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hFlEq, Bool.false_eq_true, ↓reduceIte]
+    have hCondPub : condFlagsTaint abs cc = .pub := by
+      cases h : condFlagsTaint abs cc <;> simp_all
+    have hCondEq := evalCond_eq_of_condFlagsTaint hc cc hCondPub
+    simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hCondEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact { hc with pcEq := rfl, haltedEq := rfl, flagsEq := fun _ => rfl }
+    · cases cc with
+      | ne =>
+        simp only [stepAbsEdge, hins]
+        by_cases hfall : ((if evalCond s₂.flags .ne then di.relTarget rel else di.nextPc) == di.nextPc &&
+                          (if evalCond s₂.flags .ne then di.relTarget rel else di.nextPc) != di.relTarget rel) = true
+        · simp only [hfall, ↓reduceIte]
+          have hNotTaken : evalCond s₂.flags .ne = false := by
+            cases ht : evalCond s₂.flags .ne with
+            | false => rfl
+            | true => simp [ht] at hfall
+          have hZf2 : s₂.flags.zf = true := by
+            simp only [evalCond, Bool.not_eq_false'] at hNotTaken; exact hNotTaken
+          have hZf1 : s₁.flags.zf = true := by
+            rw [hNotTaken] at hCondEq
+            simp only [evalCond, Bool.not_eq_false'] at hCondEq; exact hCondEq
+          cases hcur : abs.stackWipe with
+          | none =>
+            dsimp only
+            exact { hc with pcEq := rfl, haltedEq := rfl }
+          | some sw =>
+            dsimp only
+            cases hce : sw.cmpEndOff with
+            | none =>
+              dsimp only
+              refine { hc with
+                pcEq := rfl
+                haltedEq := rfl
+                stackWipeOk := fun s hs => stackWipeCompat_clearCmp hc s (by rw [hcur]; exact hs) }
+            | some endOff =>
+              dsimp only
+              by_cases hok : (!sw.stepDone && decide (sw.startOff ≤ endOff) &&
+                              stackOffInWindow sw.startOff && stackOffInWindow endOff) = true
+              · simp only [hok, ite_true]
+                simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hok
+                rcases hok with ⟨⟨⟨hStepF, hLe⟩, hWinS⟩, hWinE⟩
+                rcases hc.stackWipeOk sw hcur with ⟨k, hR1, hR2, hInCur, hMemW, hZf⟩
+                have hInEnd := stackOffInWindow_to_inStackOff L hWinE
+                have hEqBv : L.sp0 + BitVec.ofInt 64 (sw.startOff + Int.ofNat (8 * k)) =
+                             L.sp0 + BitVec.ofInt 64 endOff := by
+                  have hZ1 := (hZf endOff hce).1
+                  rw [hZf1, hR1] at hZ1
+                  exact eq_of_beq hZ1.symm
+                have hCurEqEnd : sw.startOff + Int.ofNat (8 * k) = endOff :=
+                  L.stackInj _ _ hInCur.1 hInCur.2 hInEnd.1 hInEnd.2 hEqBv
+                have hWipedAll : ∀ o : Int, sw.startOff ≤ o → o < endOff →
+                    L.inStackOff o ∧
+                    s₁.mem (L.sp0 + BitVec.ofInt 64 o) = 0#8 ∧
+                    s₂.mem (L.sp0 + BitVec.ofInt 64 o) = 0#8 := by
+                  intro o hlo hhi
+                  apply hMemW o hlo
+                  simp only [hStepF, Bool.false_eq_true, ↓reduceIte, Int.add_zero]
+                  omega
+                refine { hc with
+                  pcEq := rfl
+                  haltedEq := rfl
+                  memLowEq := fun a hNotSec hNotHeap => by
+                    by_cases hInOrig : addrInSecStack L.sp0 abs a
+                    · rcases hInOrig with ⟨o, hoMem, rfl⟩
+                      by_cases hRng : sw.startOff ≤ o ∧ o < endOff
+                      · have ⟨_, hm1, hm2⟩ := hWipedAll o hRng.1 hRng.2
+                        rw [hm1, hm2]
+                      · exfalso; apply hNotSec
+                        refine ⟨o, ?_, rfl⟩
+                        simp only [List.mem_filter, Bool.not_eq_true', Bool.and_eq_false_iff,
+                                   decide_eq_false_iff_not]
+                        refine ⟨hoMem, ?_⟩
+                        by_cases h1 : sw.startOff ≤ o
+                        · right; exact fun h2 => hRng ⟨h1, h2⟩
+                        · left; exact h1
+                    · exact hc.memLowEq a hInOrig hNotHeap
+                  stackWipedOk := fun o ho => by
+                    simp only [mem_dedupList, List.mem_append] at ho
+                    rcases ho with hOld | hNew
+                    · exact hc.stackWipedOk o hOld
+                    · rcases mem_byteRange.mp hNew with ⟨i, hi, rfl⟩
+                      apply hWipedAll (sw.startOff + Int.ofNat i)
+                      · change sw.startOff ≤ sw.startOff + (i : Int); omega
+                      · change sw.startOff + (i : Int) < endOff
+                        have : ((endOff - sw.startOff).toNat : Int) = endOff - sw.startOff :=
+                          Int.toNat_of_nonneg (by omega)
+                        omega
+                  stackWipeOk := fun _ h => by simp at h }
+              · simp only [hok]
+                refine { hc with
+                  pcEq := rfl
+                  haltedEq := rfl
+                  stackWipeOk := fun s hs => stackWipeCompat_clearCmp hc s (by rw [hcur]; exact hs) }
+        · simp only [hfall, Bool.false_eq_true, ↓reduceIte]
+          exact { hc with pcEq := rfl, haltedEq := rfl, stackWipeOk := stackWipeCompat_clearCmp hc }
+      | o | no | b | ae | e | be | a | s | ns | l | ge | le | g =>
+        simp only [stepAbsEdge, stepAbs, hins]
+        exact { hc with pcEq := rfl, haltedEq := rfl }
     · intro _
       simp only [succPcs, hins, List.mem_cons]
       cases evalCond s₂.flags cc <;> simp
@@ -3390,7 +4266,7 @@ theorem step_sound
       have ⟨hRes1, hRes2⟩ := free_residue_zero (payOff := payOff) hc hWipeCond
       simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hProgFree, target, hfo, Option.map, hRes1, hPcEq, hRes2, Bool.false_eq_true, ↓reduceIte]
       refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-      · simp only [stepAbs, hins, target, hfree, ↓reduceIte]
+      · simp only [stepAbsEdge, stepAbs, hins, target, hfree, ↓reduceIte]
         exact {
           pcEq := rfl
           haltedEq := rfl
@@ -3398,10 +4274,13 @@ theorem step_sound
           regPtrOk := hc.regPtrOk
           regZeroOk := hc.regZeroOk
           flagsEq := hc.flagsEq
+          cfEq := hc.cfEq
           memLowEq := hc.memLowEq
           heapWipedOk := hc.heapWipedOk
           stackWipedOk := hc.stackWipedOk
           stackPtrsOk := hc.stackPtrsOk
+          objPtrSlotsOk := hc.objPtrSlotsOk
+          stackWipeOk := fun _ h => by simp at h
         }
       · intro _; simp [succPcs, hins]
       · intro h; simp at h
@@ -3422,9 +4301,14 @@ theorem step_sound
               if x == .rax then setReg s x .pub freshPtr false
               else setReg s x .sec .unknown false) abs).secStackBytes = abs.secStackBytes :=
           foldl_setReg_secStack callerSavedRegs _ (fun s x => by cases x == .rax <;> rfl) abs
+        have hObjEq :
+            (callerSavedRegs.foldl (fun s x =>
+              if x == .rax then setReg s x .pub freshPtr false
+              else setReg s x .sec .unknown false) abs).objPtrSlots = abs.objPtrSlots :=
+          foldl_setReg_objPtrSlots callerSavedRegs _ (fun s x => by cases x == .rax <;> rfl) abs
         simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hProgFree, hProgAlloc, target, hfo, Option.map, halloc, hPcEq, Bool.false_eq_true, ↓reduceIte]
         refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-        · simp only [stepAbs, hins, target, hfree, halloc, Bool.false_eq_true, ↓reduceIte]
+        · simp only [stepAbsEdge, stepAbs, hins, target, hfree, halloc, Bool.false_eq_true, ↓reduceIte]
           refine {
             pcEq := rfl
             haltedEq := rfl
@@ -3460,6 +4344,7 @@ theorem step_sound
                 rw [(hf.2.2 hcs).2.2] at hz
                 exact hc.regZeroOk r hz
             flagsEq := fun h => by contradiction
+            cfEq := fun h => by contradiction
             memLowEq := fun a hNotSec hnh => by
               apply hExt.allocMemEq _ s₁ s₂ hRdiEq a hnh
               apply hc.memLowEq a _ hnh
@@ -3468,73 +4353,159 @@ theorem step_sound
             heapWipedOk := fun _ _ h => by simp at h
             stackWipedOk := fun _ h => by simp at h
             stackPtrsOk := fun _ _ h => by simp at h
+            objPtrSlotsOk := fun id off hmem i hi => by
+              rw [hObjEq] at hmem
+              have ⟨hH, hmEq⟩ := hc.objPtrSlotsOk id off hmem i hi
+              exact ⟨hH, hExt.allocObjPtrEq _ s₁ s₂ hRdiEq _ hmEq⟩
+            stackWipeOk := fun _ h => by simp at h
           }
         · intro _; simp [succPcs, hins]
         · intro h; contradiction
         · intro _ h; simp at h
       | false =>
-        have hSpill := hCheck.1.1.2
-        have hSecEq :
-            (callerSavedRegs.foldl (fun s x => setReg s x .sec .unknown false) abs).secStackBytes =
-              abs.secStackBytes :=
-          foldl_setReg_secStack callerSavedRegs _ (fun _ _ => rfl) abs
-        simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hProgFree, hProgAlloc, target, hfo, Option.map, halloc, hPcEq, Bool.false_eq_true, ↓reduceIte]
-        refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-        · simp only [stepAbs, hins, target, hfree, halloc, Bool.false_eq_true, ↓reduceIte]
-          refine {
-            pcEq := rfl
-            haltedEq := rfl
-            regEq := fun r hpub => by
-              have hf := foldl_setReg_all_sec callerSavedRegs abs r
-              by_cases hcs : r ∈ callerSavedRegs
-              · have hsec := (hf.1 hcs).1; rw [hsec] at hpub; contradiction
-              · have hcsBool := not_in_callerSaved_implies_calleeSaved r hcs
-                rw [hExt.callCalleeSaved _ _ r hcsBool, hExt.callCalleeSaved _ _ r hcsBool]
-                have hreg := (hf.2 hcs).1; rw [hreg] at hpub
-                exact hc.regEq r hpub
-            regPtrOk := fun r => by
-              have hf := foldl_setReg_all_sec callerSavedRegs abs r
-              by_cases hcs : r ∈ callerSavedRegs
-              · rw [(hf.1 hcs).2.1]; trivial
-              · have hcsBool := not_in_callerSaved_implies_calleeSaved r hcs
-                rw [hExt.callCalleeSaved _ _ r hcsBool, hExt.callCalleeSaved _ _ r hcsBool, (hf.2 hcs).2.1]
-                exact hc.regPtrOk r
-            regZeroOk := fun r hz => by
-              have hf := foldl_setReg_all_sec callerSavedRegs abs r
-              by_cases hcs : r ∈ callerSavedRegs
-              · rw [(hf.1 hcs).2.2] at hz; contradiction
-              · have hcsBool := not_in_callerSaved_implies_calleeSaved r hcs
-                rw [hExt.callCalleeSaved _ _ r hcsBool, hExt.callCalleeSaved _ _ r hcsBool]
-                rw [(hf.2 hcs).2.2] at hz
-                exact hc.regZeroOk r hz
-            flagsEq := fun h => by contradiction
-            memLowEq := fun a hNotSec hnh => by
-              cases hsecCallee : cfg.isSecretCalleeTarget target with
-              | false =>
-                simp only [target, hfree, halloc, hsecCallee, Bool.not_false, Bool.true_and] at hSpill
-                have hEmptyStack : abs.secStackBytes.isEmpty = true := by
-                  cases he : abs.secStackBytes.isEmpty with
-                  | true => rfl
-                  | false => simp [he] at hSpill
-                have hMemNonHeap : ∀ a', ¬ L.isAnyHeapAddr a' → s₁.mem a' = s₂.mem a' := by
-                  intro a' hnh'
-                  apply hc.memLowEq a' _ hnh'
-                  rintro ⟨o, ho, _⟩
-                  have hnil := List.isEmpty_iff.mp hEmptyStack
-                  rw [hnil] at ho; simp at ho
-                exact hExt.callMemEq _ s₁ s₂ hMemNonHeap a hnh
-              | true =>
+        cases hobjret : cfg.isSecretObjRetTarget target with
+        | true =>
+          let freshPtr : PtrOrigin := .heapObj (16 + di.addr.toNat) none
+          have hSecEq :
+              (callerSavedRegs.foldl (fun s x =>
+                if x == .rax then setReg s x .pub freshPtr false
+                else setReg s x .sec .unknown false) abs).secStackBytes = abs.secStackBytes :=
+            foldl_setReg_secStack callerSavedRegs _ (fun s x => by cases x == .rax <;> rfl) abs
+          have hObjEq :
+              (callerSavedRegs.foldl (fun s x =>
+                if x == .rax then setReg s x .pub freshPtr false
+                else setReg s x .sec .unknown false) abs).objPtrSlots = abs.objPtrSlots :=
+            foldl_setReg_objPtrSlots callerSavedRegs _ (fun s x => by cases x == .rax <;> rfl) abs
+          simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hProgFree, hProgAlloc, hProgSecretObjRet,
+                     target, hfo, Option.map, halloc, hobjret, hPcEq, Bool.false_eq_true, ↓reduceIte]
+          refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
+          · simp only [stepAbsEdge, stepAbs, hins, target, hfree, halloc, hobjret, Bool.false_eq_true, ↓reduceIte]
+            refine {
+              pcEq := rfl
+              haltedEq := rfl
+              regEq := fun r hpub => by
+                have hf := foldl_setReg_alloc freshPtr callerSavedRegs abs r
+                by_cases hcs : r ∈ callerSavedRegs
+                · by_cases hrax : r = .rax
+                  · subst hrax; exact hExt.secretObjRetEq _ s₁ s₂
+                  · have hsec := (hf.1 hcs hrax).1; rw [hsec] at hpub; contradiction
+                · have hcsBool := not_in_callerSaved_implies_calleeSaved r hcs
+                  rw [hExt.secretObjCalleeSaved _ _ r hcsBool, hExt.secretObjCalleeSaved _ _ r hcsBool]
+                  have hreg := (hf.2.2 hcs).1; rw [hreg] at hpub
+                  exact hc.regEq r hpub
+              regPtrOk := fun r => by
+                have hf := foldl_setReg_alloc freshPtr callerSavedRegs abs r
+                by_cases hcs : r ∈ callerSavedRegs
+                · by_cases hrax : r = .rax
+                  · subst hrax
+                    rw [(hf.2.1 hcs rfl).2.1]
+                    exact hExt.secretObjRetEq _ s₁ s₂
+                  · rw [(hf.1 hcs hrax).2.1]; trivial
+                · have hcsBool := not_in_callerSaved_implies_calleeSaved r hcs
+                  rw [hExt.secretObjCalleeSaved _ _ r hcsBool, hExt.secretObjCalleeSaved _ _ r hcsBool, (hf.2.2 hcs).2.1]
+                  exact hc.regPtrOk r
+              regZeroOk := fun r hz => by
+                have hf := foldl_setReg_alloc freshPtr callerSavedRegs abs r
+                by_cases hcs : r ∈ callerSavedRegs
+                · by_cases hrax : r = .rax
+                  · rw [(hf.2.1 hcs hrax).2.2] at hz; contradiction
+                  · rw [(hf.1 hcs hrax).2.2] at hz; contradiction
+                · have hcsBool := not_in_callerSaved_implies_calleeSaved r hcs
+                  rw [hExt.secretObjCalleeSaved _ _ r hcsBool, hExt.secretObjCalleeSaved _ _ r hcsBool]
+                  rw [(hf.2.2 hcs).2.2] at hz
+                  exact hc.regZeroOk r hz
+              flagsEq := fun h => by contradiction
+              cfEq := fun h => by contradiction
+              memLowEq := fun a hNotSec hnh => by
                 have hNotSecOrig : ¬ addrInSecStack L.sp0 abs a := by
                   rintro ⟨o, ho, rfl⟩
                   exact hNotSec ⟨o, by rw [hSecEq]; exact ho, rfl⟩
-                exact hExt.secretCallMemEq _ (addrInSecStack L.sp0 abs) s₁ s₂ hc.memLowEq a hNotSecOrig hnh
-            heapWipedOk := fun _ _ h => by simp at h
-            stackWipedOk := fun _ h => by simp at h
-            stackPtrsOk := fun _ _ h => by simp at h
-          }
-        · intro _; simp [succPcs, hins]
-        · intro h; contradiction
-        · intro _ h; simp at h
+                exact hExt.secretObjMemEq _ (addrInSecStack L.sp0 abs) s₁ s₂ hc.memLowEq a hNotSecOrig hnh
+              heapWipedOk := fun _ _ h => by simp at h
+              stackWipedOk := fun _ h => by simp at h
+              stackPtrsOk := fun _ _ h => by simp at h
+              objPtrSlotsOk := fun id off hmem i hi => by
+                rw [hObjEq] at hmem
+                have ⟨hH, hmEq⟩ := hc.objPtrSlotsOk id off hmem i hi
+                exact ⟨hH, hExt.secretObjPtrEq _ s₁ s₂ _ hmEq⟩
+              stackWipeOk := fun _ h => by simp at h
+            }
+          · intro _; simp [succPcs, hins]
+          · intro h; contradiction
+          · intro _ h; simp at h
+        | false =>
+          have hSpill := hCheck.1.1.2
+          have hSecEq :
+              (callerSavedRegs.foldl (fun s x => setReg s x .sec .unknown false) abs).secStackBytes =
+                abs.secStackBytes :=
+            foldl_setReg_secStack callerSavedRegs _ (fun _ _ => rfl) abs
+          simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hProgFree, hProgAlloc, hProgSecretObjRet,
+                     target, hfo, Option.map, halloc, hobjret, hPcEq, Bool.false_eq_true, ↓reduceIte]
+          refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
+          · simp only [stepAbsEdge, stepAbs, hins, target, hfree, halloc, hobjret, Bool.false_eq_true, ↓reduceIte]
+            refine {
+              pcEq := rfl
+              haltedEq := rfl
+              regEq := fun r hpub => by
+                have hf := foldl_setReg_all_sec callerSavedRegs abs r
+                by_cases hcs : r ∈ callerSavedRegs
+                · have hsec := (hf.1 hcs).1; rw [hsec] at hpub; contradiction
+                · have hcsBool := not_in_callerSaved_implies_calleeSaved r hcs
+                  rw [hExt.callCalleeSaved _ _ r hcsBool, hExt.callCalleeSaved _ _ r hcsBool]
+                  have hreg := (hf.2 hcs).1; rw [hreg] at hpub
+                  exact hc.regEq r hpub
+              regPtrOk := fun r => by
+                have hf := foldl_setReg_all_sec callerSavedRegs abs r
+                by_cases hcs : r ∈ callerSavedRegs
+                · rw [(hf.1 hcs).2.1]; trivial
+                · have hcsBool := not_in_callerSaved_implies_calleeSaved r hcs
+                  rw [hExt.callCalleeSaved _ _ r hcsBool, hExt.callCalleeSaved _ _ r hcsBool, (hf.2 hcs).2.1]
+                  exact hc.regPtrOk r
+              regZeroOk := fun r hz => by
+                have hf := foldl_setReg_all_sec callerSavedRegs abs r
+                by_cases hcs : r ∈ callerSavedRegs
+                · rw [(hf.1 hcs).2.2] at hz; contradiction
+                · have hcsBool := not_in_callerSaved_implies_calleeSaved r hcs
+                  rw [hExt.callCalleeSaved _ _ r hcsBool, hExt.callCalleeSaved _ _ r hcsBool]
+                  rw [(hf.2 hcs).2.2] at hz
+                  exact hc.regZeroOk r hz
+              flagsEq := fun h => by contradiction
+              cfEq := fun h => by contradiction
+              memLowEq := fun a hNotSec hnh => by
+                cases hsecCallee : cfg.isSecretCalleeTarget target with
+                | false =>
+                  simp only [target, hfree, halloc, hsecCallee, Bool.not_false, Bool.true_and] at hSpill
+                  have hEmptyStack : abs.secStackBytes.isEmpty = true := by
+                    cases he : abs.secStackBytes.isEmpty with
+                    | true => rfl
+                    | false => simp [he] at hSpill
+                  have hMemNonHeap : ∀ a', ¬ L.isAnyHeapAddr a' → s₁.mem a' = s₂.mem a' := by
+                    intro a' hnh'
+                    apply hc.memLowEq a' _ hnh'
+                    rintro ⟨o, ho, _⟩
+                    have hnil := List.isEmpty_iff.mp hEmptyStack
+                    rw [hnil] at ho; simp at ho
+                  exact hExt.callMemEq _ s₁ s₂ hMemNonHeap a hnh
+                | true =>
+                  have hNotSecOrig : ¬ addrInSecStack L.sp0 abs a := by
+                    rintro ⟨o, ho, rfl⟩
+                    exact hNotSec ⟨o, by rw [hSecEq]; exact ho, rfl⟩
+                  exact hExt.secretCallMemEq _ (addrInSecStack L.sp0 abs) s₁ s₂ hc.memLowEq a hNotSecOrig hnh
+              heapWipedOk := fun _ _ h => by simp at h
+              stackWipedOk := fun _ h => by simp at h
+              stackPtrsOk := fun _ _ h => by simp at h
+              objPtrSlotsOk := fun id off hmem i hi => by
+                cases hsecCallee : cfg.isSecretCalleeTarget target with
+                | false => simp [target, hsecCallee] at hmem
+                | true =>
+                  simp only [target, hsecCallee, ↓reduceIte] at hmem
+                  have ⟨hH, hmEq⟩ := hc.objPtrSlotsOk id off hmem i hi
+                  exact ⟨hH, hExt.secretCallObjPtrEq _ s₁ s₂ _ hmEq⟩
+              stackWipeOk := fun _ h => by simp at h
+            }
+          · intro _; simp [succPcs, hins]
+          · intro h; contradiction
+          · intro _ h; simp at h
   | callInd _ =>
     simp [checkInstr, hins] at hCheck
   | ret =>
@@ -3546,29 +4517,34 @@ theorem step_sound
       | false => simp [he] at hs
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]; exact { hc with pcEq := rfl, haltedEq := rfl }
+    · simp only [stepAbsEdge, stepAbs, hins]; exact { hc with pcEq := rfl, haltedEq := rfl }
     · intro h; contradiction
     · intro _; dsimp only; exact stack_clean_memEq hc hEmptyStack
     · intro _ h; simp at h
   | nop =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]; exact { hc with pcEq := rfl, haltedEq := rfl }
+    · simp only [stepAbsEdge, stepAbs, hins]; exact { hc with pcEq := rfl, haltedEq := rfl }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
   | clc =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      exact { hc with pcEq := rfl, haltedEq := rfl, flagsEq := fun hp => by rw [hc.flagsEq hp] }
+    · simp only [stepAbsEdge, stepAbs, hins]
+      exact { hc with
+        pcEq := rfl
+        haltedEq := rfl
+        flagsEq := fun hp => by rw [hc.flagsEq hp]
+        cfEq := fun _ => rfl
+        stackWipeOk := hc.stackWipeOk }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
   | cqo =>
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       refine {
         pcEq := rfl
         haltedEq := rfl
@@ -3596,10 +4572,13 @@ theorem step_sound
             simp only [hb, Bool.false_eq_true, ↓reduceIte] at hz
             rw [writeRegW_other hr, writeRegW_other hr]; exact hc.regZeroOk r hz
         flagsEq := hc.flagsEq
+        cfEq := hc.cfEq
         memLowEq := hc.memLowEq
         heapWipedOk := hc.heapWipedOk
         stackWipedOk := hc.stackWipedOk
         stackPtrsOk := hc.stackPtrsOk
+        objPtrSlotsOk := hc.objPtrSlotsOk
+        stackWipeOk := stackWipeCompat_killReg hc ⟨rfl, rfl⟩
       }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
@@ -3614,19 +4593,19 @@ theorem step_sound
     have hDiv := readRegW_eq (w := w) (hc.regEq divisor hPubAll.2.2)
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hLo, hHi, hDiv, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
-      have hc1 := relCompat_updateRegs hc (npc := di.nextPc) (r := .rax) (w := w)
+    · simp only [stepAbsEdge, stepAbs, hins]
+      have hc1 := relCompat_updateRegs_keepFlags hc (npc := di.nextPc) (r := .rax) (w := w)
         (v₁ := if readRegW s₂.regs w divisor == 0#64 then 0#64 else readRegW s₂.regs w .rax / readRegW s₂.regs w divisor)
         (v₂ := if readRegW s₂.regs w divisor == 0#64 then 0#64 else readRegW s₂.regs w .rax / readRegW s₂.regs w divisor)
         (valT := Taint.join (abs.regTaint .rax) (Taint.join (abs.regTaint .rdx) (abs.regTaint divisor)))
-        (p := .unknown) (z := false) (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
-        (fun _ => rfl) (fun _ _ => trivial) (fun _ _ hz => by contradiction) hc.flagsEq
-      exact relCompat_updateRegs hc1 (npc := di.nextPc) (r := .rdx) (w := w)
+        (p := .unknown) (z := false)
+        (fun _ => rfl) (fun _ _ => trivial) (fun _ _ hz => by contradiction)
+      exact relCompat_updateRegs_keepFlags hc1 (npc := di.nextPc) (r := .rdx) (w := w)
         (v₁ := if readRegW s₂.regs w divisor == 0#64 then 0#64 else readRegW s₂.regs w .rax % readRegW s₂.regs w divisor)
         (v₂ := if readRegW s₂.regs w divisor == 0#64 then 0#64 else readRegW s₂.regs w .rax % readRegW s₂.regs w divisor)
         (valT := Taint.join (abs.regTaint .rax) (Taint.join (abs.regTaint .rdx) (abs.regTaint divisor)))
-        (p := .unknown) (z := false) (fl₁ := s₁.flags) (fl₂ := s₂.flags) (flT := abs.flagsTaint)
-        (fun _ => rfl) (fun _ _ => trivial) (fun _ _ hz => by contradiction) hc.flagsEq
+        (p := .unknown) (z := false)
+        (fun _ => rfl) (fun _ _ => trivial) (fun _ _ hz => by contradiction)
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
     · intro _ h; simp at h
@@ -3636,7 +4615,7 @@ theorem step_sound
     have hEax := readRegW_eq (w := .w32) (hc.regEq .rax hRaxPub)
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hEax, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       refine {
         pcEq := rfl
         haltedEq := rfl
@@ -3662,10 +4641,13 @@ theorem step_sound
             simp only [hb, Bool.false_eq_true, ↓reduceIte] at hz
             rw [writeRegW_other hr, writeRegW_other hr]; exact hc.regZeroOk r hz
         flagsEq := hc.flagsEq
+        cfEq := hc.cfEq
         memLowEq := hc.memLowEq
         heapWipedOk := hc.heapWipedOk
         stackWipedOk := hc.stackWipedOk
         stackPtrsOk := hc.stackPtrsOk
+        objPtrSlotsOk := hc.objPtrSlotsOk
+        stackWipeOk := stackWipeCompat_killReg hc ⟨rfl, rfl⟩
       }
     · intro _; simp [succPcs, hins]
     · intro h; simp at h
@@ -3682,7 +4664,7 @@ theorem step_sound
     have hmv := loadMemLE_eq_of_pub hc hWin hpub hSafe hLoadPub
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, hmv, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       have hEqAlu :
           Taint.join (loadMemTaint abs addr w) (if op.readsCarry then abs.flagsTaint else .pub) = .pub →
           evalAlu op w (readMemLE s₂.mem (evalMemAddr s₂.regs di.nextPc addr) w) imm s₁.flags =
@@ -3710,7 +4692,7 @@ theorem step_sound
     have hsv := readRegW_eq (w := w) (hc.regEq src hSrcPub)
     simp only [stepConc, hNotHalted, hNotHalted2, hFetch2, hins, hPcEq, hea, hmv, hsv, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, _, _, rfl, rfl, ?_, ?_, ?_, ?_⟩
-    · simp only [stepAbs, hins]
+    · simp only [stepAbsEdge, stepAbs, hins]
       have hEqAlu :
           Taint.join (loadMemTaint abs addr w) (Taint.join (abs.regTaint src) (if op.readsCarry then abs.flagsTaint else .pub)) = .pub →
           evalAlu op w (readMemLE s₂.mem (evalMemAddr s₂.regs di.nextPc addr) w) (readRegW s₂.regs w src) s₁.flags =
@@ -3769,6 +4751,7 @@ theorem exec_postFixpoint_sound
     (hProgFree : prog.freeAddrs = fun addr => (cfg.freeTargetOffset? addr).map (fun off => (off, cfg.expectWipeBytes)))
     (hProgAlloc : prog.allocAddrs = fun addr => cfg.isAllocTarget addr)
     (hProgSecretCallee : prog.secretCalleeAddrs = fun addr => cfg.isTailSecretCallee addr)
+    (hProgSecretObjRet : prog.secretObjRetAddrs = fun addr => cfg.isSecretObjRetTarget addr)
     (hPfp : verifyPostFixpoint cfg prog inv = true)
     (hRegSafe : ExecRegionSafe L inv prog)
     (hExt : ExtCallSound L ext) :
@@ -3793,7 +4776,7 @@ theorem exec_postFixpoint_sound
         abs.secStackBytes.all stackOffInWindow = true ∧
         (checkInstr cfg abs di).isEmpty = true ∧
         ∀ spc ∈ succPcs cfg di,
-          ∃ aNext, lookupInv inv spc = some aNext ∧ AbsState.le (stepAbs cfg abs di) aNext = true := by
+          ∃ aNext, lookupInv inv spc = some aNext ∧ AbsState.le (stepAbsEdge cfg abs di spc) aNext = true := by
     intro pc abs hmem
     simp only [verifyPostFixpoint, Bool.and_eq_true, List.all_eq_true] at hPfp
     have hrow := hPfp.2 (pc, abs) hmem
@@ -3833,7 +4816,8 @@ theorem exec_postFixpoint_sound
         rw [hFetch] at hRow
         rcases hRow with ⟨_, hWin, hCheck, hSuccs⟩
         have hSafe := hRegSafe s₁.pc abs di s₁ s₂ hLook hFetch hc rfl hH1
-        rcases step_sound cfg L prog ext abs di s₁ s₂ hProgFree hProgAlloc hProgSecretCallee hc hH1 hFetch hWin hCheck hSafe hExt
+        rcases step_sound cfg L prog ext abs di s₁ s₂ hProgFree hProgAlloc hProgSecretCallee hProgSecretObjRet
+            hc hH1 hFetch hWin hCheck hSafe hExt
           with ⟨ev, s₁', s₂', hStep1, hStep2, hc', hSuccPc, hHaltMem', hFreeZero⟩
         simp only [execConc, hStep1, hStep2]
         cases hH1' : s₁'.halted with
@@ -3909,7 +4893,7 @@ theorem sail_taint_sound
   have hLookS1 : lookupInv (analyzeSailFn cfg insns).invariant s₁.pc = some a0 := by
     rw [hInit.pc1]; exact hLook0
   have hMain := exec_postFixpoint_sound cfg L (buildProgram cfg insns) ext
-    (analyzeSailFn cfg insns).invariant rfl rfl rfl hPfp hRegSafe hExt
+    (analyzeSailFn cfg insns).invariant rfl rfl rfl rfl hPfp hRegSafe hExt
     fuel s₁ s₂ a0 hLookS1 hc0 (fun hh => by rw [hInit.halted1] at hh; contradiction)
   exact ⟨hMain.1, hMain.2.2⟩
 
@@ -3946,7 +4930,7 @@ theorem sail_free_wipe_zero
   have hLookS1 : lookupInv (analyzeSailFn cfg insns).invariant s₁.pc = some a0 := by
     rw [hInit.pc1]; exact hLook0
   have hMain := exec_postFixpoint_sound cfg L (buildProgram cfg insns) ext
-    (analyzeSailFn cfg insns).invariant rfl rfl rfl hPfp hRegSafe hExt
+    (analyzeSailFn cfg insns).invariant rfl rfl rfl rfl hPfp hRegSafe hExt
     fuel s₁ s₂ a0 hLookS1 hc0 (fun hh => by rw [hInit.halted1] at hh; contradiction)
   exact hMain.2.1
 

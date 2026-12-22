@@ -783,6 +783,14 @@ if(USE_MIMALLOC)
 endif()
 install(DIRECTORY ${LEAN_BINARY_DIR}/include/ DESTINATION include)
 configure_file(${LEAN_SOURCE_DIR}/lean.mk.in ${LEAN_BINARY_DIR}/share/lean/lean.mk)
+if(STAGE GREATER 0)
+  file(
+    COPY
+      "${LEAN_SOURCE_DIR}/../tests/bincheck/data/intel-doit-2026-02-23.txt"
+      "${LEAN_SOURCE_DIR}/../tests/bincheck/data/arm-a64-dit-2026-09.txt"
+    DESTINATION "${LEAN_BINARY_DIR}/share/lean/bincheck/data"
+  )
+endif()
 install(DIRECTORY ${LEAN_BINARY_DIR}/share/ DESTINATION share)
 
 include_directories(${LEAN_SOURCE_DIR})
