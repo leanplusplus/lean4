@@ -950,7 +950,11 @@ set(
   LeanIR
 )
 if(NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
-  list(APPEND STDLIBS Lake LeanChecker LeanBinCheck)
+  list(APPEND STDLIBS Lake LeanChecker)
+  # `lean-bincheck` is not needed for bootstrapping, and stage 0's `libLean.a` would claim its modules
+  if(STAGE GREATER 0)
+    list(APPEND STDLIBS LeanBinCheck)
+  endif()
 endif()
 
 add_custom_target(
@@ -1179,7 +1183,9 @@ endif()
 if(NOT CMAKE_SYSTEM_NAME MATCHES "Emscripten")
   add_custom_target(leanir ALL DEPENDS leanshared initialize_minimal_shim COMMAND $(MAKE) -f ${CMAKE_BINARY_DIR}/stdlib.make leanir VERBATIM)
   add_custom_target(leanexport ALL DEPENDS leanshared COMMAND $(MAKE) -f ${CMAKE_BINARY_DIR}/stdlib.make leanexport VERBATIM)
-  add_custom_target(lean-bincheck ALL DEPENDS leanshared COMMAND $(MAKE) -f ${CMAKE_BINARY_DIR}/stdlib.make lean-bincheck VERBATIM)
+  if(STAGE GREATER 0)
+    add_custom_target(lean-bincheck ALL DEPENDS leanshared COMMAND $(MAKE) -f ${CMAKE_BINARY_DIR}/stdlib.make lean-bincheck VERBATIM)
+  endif()
 endif()
 
 # use Bash version for building, use Lean version in bin/ for tests & distribution
