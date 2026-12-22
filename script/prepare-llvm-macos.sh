@@ -49,10 +49,20 @@ echo -n " -DLEAN_EXTRA_CXX_FLAGS='${EXTRA_FLAGS:-}'"
 if [[ -L llvm-host ]]; then
   echo -n " -DCMAKE_C_COMPILER=$PWD/stage1/bin/clang"
   gcp $GMP/lib/libgmp.a stage1/lib/
+  if [[ -n "${MACOSX_DEPLOYMENT_TARGET:-}" ]]; then
+    bad_minos=$(otool -l stage1/lib/libgmp.a | awk -v target="$MACOSX_DEPLOYMENT_TARGET" '
+      function ver(v,   a, n) { n = split(v, a, "."); return a[1]*10000 + (n>=2 ? a[2]*100 : 0) + (n>=3 ? a[3] : 0) }
+      $1 == "minos" && ver($2) > ver(target) { print $2; exit }
+    ')
+    if [[ -n "$bad_minos" ]]; then
+      echo "error: $GMP/lib/libgmp.a has minos $bad_minos > MACOSX_DEPLOYMENT_TARGET ($MACOSX_DEPLOYMENT_TARGET); build GMP from source with MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET and set GMP=<prefix>" >&2
+      exit 1
+    fi
+  fi
   gcp $LIBUV/lib/libuv.a stage1/lib/
   gcp $OPENSSL/lib/libssl.a $OPENSSL/lib/libcrypto.a stage1/lib/
-  # compile against the bundled OpenSSL's headers, not those of whichever OpenSSL is linked into
-  # the Homebrew prefix
+  # compile against the bundled GMP and OpenSSL headers, not those linked into the Homebrew prefix
+  echo -n " -DGMP_INCLUDE_DIR=$GMP/include -DGMP_LIBRARIES=$GMP/lib/libgmp.a"
   echo -n " -DOPENSSL_ROOT_DIR=$OPENSSL"
   echo -n " -DLEAN_EXTRA_LINKER_FLAGS='-lgmp -luv -lssl -lcrypto'"
 else

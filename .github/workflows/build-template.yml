@@ -41,6 +41,10 @@ jobs:
       # somehow MinGW clang64 (or cmake?) defaults to `g++` even though it doesn't exist
       CXX: c++
       MACOSX_DEPLOYMENT_TARGET: 11.0
+      # GMP built from source on macOS so `libgmp.a` honors MACOSX_DEPLOYMENT_TARGET rather than
+      # Homebrew's runner-OS bottle. Keep >= 6.3.0 (required by src/CMakeLists.txt).
+      GMP_SRC_VERSION: 6.3.0
+      GMP_SRC_SHA256: a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898
       # OpenSSL built from source on Intel macOS; sync with `opensslForDist` in flake.nix
       OPENSSL_SRC_VERSION: 4.1.1
       OPENSSL_SRC_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
@@ -65,7 +69,11 @@ jobs:
         if: runner.os == 'Windows'
       - name: Install Brew Packages
         run: |
-          PACKAGES=(ccache tree zstd coreutils gmp)
+          for d in /opt/homebrew/bin /usr/local/bin; do
+            case ":$PATH:" in *":$d:"*) continue ;; esac
+            if [ -x "$d/brew" ]; then echo "$d" >> "$GITHUB_PATH"; PATH="$d:$PATH"; fi
+          done
+          PACKAGES=(ccache tree zstd coreutils gnu-tar)
           if [[ "$(uname -m)" == arm64 ]]; then
             # without the update, the runner image's possibly outdated formula data considers its
             # preinstalled versions up to date
@@ -87,6 +95,44 @@ jobs:
             HOMEBREW_NO_INSTALL_FROM_API=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 \
               HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install "${PACKAGES[@]}"
           fi
+        if: runner.os == 'macOS'
+      - name: Restore GMP
+        id: restore-gmp
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/gmp
+          key: gmp-${{ env.GMP_SRC_VERSION }}-${{ matrix.os }}-macos${{ env.MACOSX_DEPLOYMENT_TARGET }}-v1
+        if: runner.os == 'macOS'
+      - name: Build GMP
+        run: |
+          cd "$RUNNER_TEMP"
+          # gmplib.org blocks GitHub Actions runner IPs, so fetch from GNU's mirror
+          curl -fsSL -o gmp.tar.xz "https://ftpmirror.gnu.org/gmp/gmp-$GMP_SRC_VERSION.tar.xz" || \
+            curl -fsSL -o gmp.tar.xz "https://ftp.gnu.org/gnu/gmp/gmp-$GMP_SRC_VERSION.tar.xz"
+          echo "$GMP_SRC_SHA256  gmp.tar.xz" | shasum -a 256 -c
+          tar xf gmp.tar.xz
+          cd "gmp-$GMP_SRC_VERSION"
+          if [[ "$(uname -m)" == arm64 ]]; then
+            build_triple=aarch64-apple-darwin
+          else
+            build_triple=x86_64-apple-darwin
+          fi
+          ./configure --prefix="$RUNNER_TEMP/gmp" --disable-shared --enable-static --with-pic --build="$build_triple"
+          make -j"$(sysctl -n hw.logicalcpu)"
+          make install
+        if: runner.os == 'macOS' && steps.restore-gmp.outputs.cache-hit != 'true'
+      - name: Save GMP
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/gmp
+          key: ${{ steps.restore-gmp.outputs.cache-primary-key }}
+        if: runner.os == 'macOS' && steps.restore-gmp.outputs.cache-hit != 'true'
+      - name: Use GMP
+        run: |
+          # found by `find_package(GMP)` in every stage
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/gmp/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          # picked up by script/prepare-llvm-macos.sh
+          echo "GMP=$RUNNER_TEMP/gmp" >> "$GITHUB_ENV"
         if: runner.os == 'macOS'
       - name: Restore OpenSSL
         id: restore-openssl
