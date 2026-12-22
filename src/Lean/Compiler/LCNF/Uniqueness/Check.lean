@@ -299,16 +299,39 @@ private inductive Template where
   | unseen
 
 /--
+Whether any local instance parameter of `p` survived arity reduction into `p._redArg`
+(read directly from `p`'s `ReduceArity` wrapper in `batch`, before `ToMono` unboxes 1-field classes).
+-/
+private def redArgKeepsLocalInst (batch : Array (Decl .pure)) (p : Name) (redName : Name)
+    (infoType : Expr) : CoreM Bool := do
+  let some wrapper := batch.find? (·.name == p) | return true
+  let .code (.let { fvarId := r0, value := .const f _ redArgs, .. } (.return r1)) := wrapper.value
+    | return true
+  unless f == redName && r0 == r1 do return true
+  let mut kept : FVarIdSet := {}
+  for a in redArgs do
+    if let .fvar fv := a then kept := kept.insert fv
+  let mut t := infoType
+  for param in wrapper.params do
+    let .forallE _ d b bi := t | break
+    let isInst := bi.isInstImplicit || (bi.isImplicit && (← isArrowClass? d).isSome)
+    if isInst && kept.contains param.fvarId then
+      return true
+    t := b
+  return false
+
+/--
 Whether calls of `decl` are expanded where they are used, so that it is judged there and not on
 its own. `p._redArg` is what is left of `p` when unused parameters are dropped.
 -/
-private def isTemplate (decl : Decl .pure) : CoreM Bool := do
+private def isTemplate (batch : Array (Decl .pure)) (decl : Decl .pure) : CoreM Bool := do
   if (← decl.isTemplateLike) then return true
   let .str p "_redArg" := decl.name | return false
   let env ← getEnv
   if hasSpecializeAttribute env p || (← isInstanceReducible p) then return true
   let some info := env.find? p | return false
-  return !hasNospecializeAttribute env p && (← hasLocalInst info.type)
+  if hasNospecializeAttribute env p || !(← hasLocalInst info.type) then return false
+  redArgKeepsLocalInst batch p decl.name info.type
 
 private def templateDecl? (f : Name) : M Template := do
   let (decl, foreign) ← match (← read).batch.find? (·.name == f) with
@@ -353,7 +376,7 @@ private def classify (f : Name) : M Callee := do
           | some decl => pure (some decl, false)
           | none => pure (← foreignDecl? f, true)
         let some decl := decl? | return .plain
-        if (← isTemplate decl) then return .helper decl foreign
+        if (← isTemplate (← read).batch decl) then return .helper decl foreign
         return .plain
     if let some decl := (← read).batch.find? (·.name == f) then
       return .helper decl false
@@ -926,13 +949,13 @@ private def hasOwnContract (decl : Decl .pure) : CoreM Bool := do
   let .code code := decl.value | return false
   return !(← callsExpanded decl.name code)
 
-private def isRoot (decl : Decl .pure) : CoreM Bool := do
+private def isRoot (batch : Array (Decl .pure)) (decl : Decl .pure) : CoreM Bool := do
   let env ← getEnv
   -- Checked where it is inlined or specialised, and where a call of it survives. An exported one
   -- is also called by code that was never checked, so its own copy is judged like any function.
   if env.contains decl.name then
     return isExport env decl.name || !(← decl.isTemplateLike) || (← hasOwnContract decl)
-  if let .str p "_redArg" := decl.name then return env.contains p && !(← isTemplate decl)
+  if let .str p "_redArg" := decl.name then return env.contains p && !(← isTemplate batch decl)
   return false
 
 private def checkDecl (decl : Decl .pure) : M Unit := do
@@ -976,10 +999,17 @@ code asks for a unique value and may be expanded into theirs. A promise alone, `
 `@*?`, asks nothing of a caller, so marks on a primitive do not make every user of it checked code.
 -/
 private def declAsks (decl : Decl .pure) : CoreM Bool := do
-  if let some info := (← getEnv).find? decl.name then
-    if (← demandsUnique (markedType (← getEnv) info)) then return true
+  let env ← getEnv
+  if let some info := env.find? decl.name then
+    if (← demandsUnique (markedType env info)) then return true
   match decl.value with
-  | .code code => demands code
+  | .code code =>
+    -- Only propagate internal demand upward when `decl` may be expanded into its callers
+    -- (templates, compiler-made helpers, or non-`@[noinline]` non-recursive functions).
+    if env.contains decl.name && !(← decl.isTemplateLike) &&
+        (decl.noinlineAttr || (decl.recursive && !decl.inlineIfReduceAttr)) then
+      return false
+    demands code
   | .extern .. => return false
 
 /--
@@ -1109,11 +1139,17 @@ def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM BatchOwnership :=
   let mut helperResultUniqueMap : NameMap Bool := {}
   let mut failedDecls : NameSet := {}
   let env ← getEnv
+  let hasCheckedRedArg (name : Name) : CoreM Bool := do
+    let redName := Name.str name "_redArg"
+    match batch.find? (·.name == redName) with
+    | some redDecl => isRoot batch redDecl
+    | none => return false
   for decl in batch do
-    if !(← isRoot decl) then
+    if !(← isRoot batch decl) then
       -- Unchecked template definitions (`@[inline]` / `@[specialize]`) are judged at their call
       -- and specialization sites rather than on their generic fallback body.
-      if env.contains decl.name && !Secret.isSecretFn env decl.name then
+      -- A `ReduceArity` wrapper around a checked `_redArg` is not an unchecked template.
+      if env.contains decl.name && !Secret.isSecretFn env decl.name && !(← hasCheckedRedArg decl.name) then
         failedDecls := failedDecls.insert decl.name
       continue
     let ctx : Ctx := { root := writtenName decl.name, batch, kind := .top none }
@@ -1123,6 +1159,9 @@ def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM BatchOwnership :=
     uniqueLets := uniqueLets.union s.relied
     if !s.errors.isEmpty then
       failedDecls := failedDecls.insert decl.name
+      let wName := writtenName decl.name
+      if wName != decl.name then
+        failedDecls := failedDecls.insert wName
       for h in s.calledHelpers do
         failedDecls := failedDecls.insert h
     else

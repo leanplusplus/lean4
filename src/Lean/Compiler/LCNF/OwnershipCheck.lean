@@ -497,7 +497,7 @@ private partial def collectUniqueUsedVars (d : Decl .impure) (code : Code .impur
         Id.run do
           let mut a := acc
           for h : i in *...ps.size do
-            if a.contains ps[i].fvarId then
+            if a.contains ps[i].fvarId && !resetJpObjParams.contains ps[i].fvarId then
               if let some (LCNF.Arg.fvar v) := args[i]? then
                 a := a.insert v
           return a
@@ -925,12 +925,12 @@ private inductive PreLetVal where
   | globalConst (node : Nat)
   | dummyObj (node : Nat)
   | dummySharedObj (node : Nat)
-  | ctor (node : Nat) (cidx : Nat) (args : List Verification.Arg)
+  | ctor (node : Nat) (cidx : Nat) (args : List Verification.Arg) (argUniqs : List Bool := [])
   | oproj (slot : Nat) (src : Nat)
   | sproj (byteOff : Nat) (src : Nat)
   | isShared (src : Nat)
   | reset (n : Nat) (src : Nat)
-  | reuse (tok : Nat) (node : Nat) (cidx : Nat) (args : List Verification.Arg)
+  | reuse (tok : Nat) (node : Nat) (cidx : Nat) (args : List Verification.Arg) (argUniqs : List Bool := [])
   | pap (fn : String) (args : List Verification.Arg)
   | call (fn : String) (args : List Verification.Arg)
 
@@ -968,12 +968,22 @@ private structure ScopeCtx where
   retTyNode? : Option Nat
   borrowedFVars : FVarIdSet
   persistentFVars : FVarIdSet
-  /-- Persistent zero-arity globals never erased on `_pconst` minting so subsequent `inc`s after
-      consumption can re-arm `persistentFVars`. -/
-  persistentRootFVars : FVarIdSet := {}
+  /-- Persistent zero-arity globals (`fvar ↦ origGlobalVid`) never erased on `_pconst` minting so
+      borrowed uses read `origGlobalVid` and subsequent `inc`s after consumption re-arm `persistentFVars`. -/
+  persistentRootFVars : Std.HashMap FVarId Nat := {}
+  /-- Remaining owned references on the currently active `_pconst` binding for a persistent global. -/
+  persistentOwnedRem : Std.HashMap FVarId Nat := {}
   /-- Non-`@*` projections (`childFVar ↦ rootParentFVar`) copied out via `inc` from a `@*` container before
       any modification/drop of `rootParentFVar` (retaining real `.oproj` loan up to `inc`, then rebinding to `.dummySharedObj`). -/
   sharedProjCopyFVars : Std.HashMap FVarId FVarId := {}
+  /-- Non-`@*`, non-`nonDown` projections (`childFVar ↦ (parentFVar, origProjVid)`) from owned parents. -/
+  projParentFVars : Std.HashMap FVarId (FVarId × Nat) := {}
+  /-- Active detached shared copies of non-unique `oproj`s (`childFVar ↦ (origProjVid, remainingOwnedRefs)`). -/
+  detachedProjOrig : Std.HashMap FVarId (Nat × Nat) := {}
+  /-- Variables refined to a runtime scalar tag inside a `cases` arm (`info.isScalar` / `defaultIsScalar`). -/
+  scalarRefinedFVars : FVarIdSet := {}
+  /-- Non-scalar `cases` scrutinees whose exact constructor is known in the current arm (`discr ↦ ctorName`). -/
+  knownAltCtor : Std.HashMap FVarId Name := {}
   /-- Transitive root `@*` container `FVarId` for borrowed element/field projections (`childFVar ↦ rootParentFVar`). -/
   borrowedRootFVars : Std.HashMap FVarId FVarId := {}
   uniqueHintFVars : FVarIdSet := {}
@@ -1005,6 +1015,63 @@ private def allocDummyObjFor (targetNode : Nat) (forBorrow : Bool := false) :
   else
     return (vid, fun k => .letDecl vid .unique (some vid) (.dummyObj vid) k)
 
+/-- True iff every path in `c` consumes/drops/returns `x` or passes `x` explicitly to a `jmp`,
+    rather than leaving `x` as an unpassed free variable of an outer join point. -/
+private partial def isPassedToJmpOrConsumed (x : FVarId) (c : Code .impure) : CompilerM Bool := do
+  match c with
+  | .let ld k =>
+    let consumed ← match ld.value with
+      | .ctor _ as | .reuse _ _ _ as | .pap _ as => pure (as.any (· == .fvar x))
+      | .fvar g as => pure (g == x || as.any (· == .fvar x))
+      | .fap f as =>
+        if !as.any (· == .fvar x) then pure false
+        else
+          let ps := ((← getImpureSignature? f).map (·.params)).getD #[]
+          pure <| (List.range as.size).any fun i =>
+            as[i]! == .fvar x && !((ps[i]?.map (·.borrow)).getD false)
+      | _ => pure false
+    if consumed then return true
+    isPassedToJmpOrConsumed x k
+  | .dec v _ _ _ _ k => if v == x then return true else isPassedToJmpOrConsumed x k
+  | .del v k => if v == x then return true else isPassedToJmpOrConsumed x k
+  | .oset _ _ y k => if y == .fvar x then return true else isPassedToJmpOrConsumed x k
+  | .inc _ _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k => isPassedToJmpOrConsumed x k
+  | .jp _ k => isPassedToJmpOrConsumed x k
+  | .cases cs => cs.alts.allM fun alt => isPassedToJmpOrConsumed x alt.getCode
+  | .jmp _ args => return args.any (· == .fvar x)
+  | .return v => return v == x
+  | .unreach _ => return true
+
+private def consumeOwnedRef (ctx : ScopeCtx) (v : FVarId) (count : Nat := 1) : ScopeCtx :=
+  let ctx := match ctx.persistentOwnedRem[v]?, ctx.persistentRootFVars[v]? with
+    | some rem, some origVid =>
+      if rem <= count then
+        { ctx with
+          varMap := ctx.varMap.insert v origVid
+          persistentFVars := ctx.persistentFVars.insert v
+          persistentOwnedRem := ctx.persistentOwnedRem.erase v
+          incdFVars := ctx.incdFVars.erase v }
+      else
+        { ctx with persistentOwnedRem := ctx.persistentOwnedRem.insert v (rem - count) }
+    | _, _ => ctx
+  match ctx.detachedProjOrig[v]? with
+  | some (origVid, rem) =>
+    if rem <= count then
+      { ctx with
+        varMap := ctx.varMap.insert v origVid
+        unownedProjFVars := ctx.unownedProjFVars.insert v
+        detachedProjOrig := ctx.detachedProjOrig.erase v
+        incdFVars := ctx.incdFVars.erase v }
+    else
+      { ctx with detachedProjOrig := ctx.detachedProjOrig.insert v (origVid, rem - count) }
+  | none => ctx
+
+private def consumeOwnedArgs (ctx : ScopeCtx) (args : Array (LCNF.Arg .impure)) : ScopeCtx :=
+  args.foldl (init := ctx) fun c a =>
+    match a with
+    | .fvar v => consumeOwnedRef c v 1
+    | .erased => c
+
 /-- Convert an `Arg .impure` into a `Verification.Arg` matching expected `.obj targetNode` or `.scalar`. -/
 private def lowerArgFor (ctx : ScopeCtx) (a : LCNF.Arg .impure) (expectObjNode? : Option Nat)
     (forBorrow : Bool := false) : BridgeM (Verification.Arg × (PreCode → PreCode)) := do
@@ -1020,6 +1087,14 @@ private def lowerArgFor (ctx : ScopeCtx) (a : LCNF.Arg .impure) (expectObjNode? 
     let (d, w) ← allocDummyObjFor targetNode forBorrow
     return (.var d, w)
   | some targetNode, .fvar x =>
+    if ctx.scalarRefinedFVars.contains x then
+      let (d, w) ← allocDummyObjFor targetNode forBorrow
+      return (.var d, w)
+    if forBorrow then
+      if let some origVid := ctx.persistentRootFVars[x]? then
+        if (← get).objVars.contains origVid then
+          unifyVars origVid targetNode
+          return (.var origVid, id)
     let vid := ctx.varMap.getD x 0
     if (← get).objVars.contains vid then
       unifyVars vid targetNode
@@ -1102,7 +1177,7 @@ partial def translateToCore (d : Decl .impure)
         return (cleanVid, fun inner => .letDecl cleanVid .unique (some cleanVid) (.call stubName [.var srcVid]) inner)
 
       let lowerCtorSlotArg (ctx : ScopeCtx) (a : LCNF.Arg .impure) (sNode : Nat) :
-          BridgeM (Verification.Arg × (PreCode → PreCode)) := do
+          BridgeM (Verification.Arg × (PreCode → PreCode) × Bool) := do
         if isAtSpecFn then
           if let .fvar v := a then
             if ctx.incdFVars.contains v && !ctx.nonDownVars.contains v then
@@ -1122,8 +1197,17 @@ partial def translateToCore (d : Decl .impure)
                   resultOwn := .unique
                   resultTyNode? := some cvid
                 })
-                return (.var cvid, fun inner => .letDecl cvid .unique (some cvid) (.call stubName [.var vid]) inner)
-        lowerArgFor ctx a (some sNode)
+                return (.var cvid, fun inner => .letDecl cvid .unique (some cvid) (.call stubName [.var vid]) inner, true)
+        let isUniqArg ← match a with
+          | .erased => pure true
+          | .fvar v =>
+            if ctx.scalarRefinedFVars.contains v then pure true
+            else
+              let vid := ctx.varMap.getD v 0
+              if !(← get).objVars.contains vid then pure true
+              else pure (ctx.uniqueHintFVars.contains v || ctx.nonDownVars.contains v)
+        let (va, vw) ← lowerArgFor ctx a (some sNode)
+        return (va, vw, isUniqArg)
 
       -- Helper to dismantle an `ExpandResetReuse` container `pfv` (or pre-`resetjp` container):
       let dismantleContainer (ctx : ScopeCtx) (pfv : FVarId) (restCode : Code .impure)
@@ -1355,7 +1439,7 @@ partial def translateToCore (d : Decl .impure)
             let ctx' := { ctx with
               varMap := ctx.varMap.insert ld.fvarId x
               persistentFVars := ctx.persistentFVars.insert ld.fvarId
-              persistentRootFVars := ctx.persistentRootFVars.insert ld.fvarId
+              persistentRootFVars := ctx.persistentRootFVars.insert ld.fvarId x
             }
             return .letDecl x .shared (some x) (.globalConst x) (← go ctx' k)
           else
@@ -1520,10 +1604,17 @@ partial def translateToCore (d : Decl .impure)
               let own : Verification.ParamOwn := if wantUniq then .unique else .shared
               modify fun s => { s with oprojInScope := s.oprojInScope.push (ld.fvarId, x, y, slot, wantUniq, wantUniq) }
               let uHints := if wantUniq then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
+              let projParents :=
+                if !wantUniq && !isND && !seedClaim && !ctx.uniqueHintFVars.contains y &&
+                    !ctx.borrowedFVars.contains y && !ctx.persistentFVars.contains y &&
+                    !isFollowedByResetJpOn y k && !hasUniqUsedOprojOnSlot ctx.uniqUsed y slot k then
+                  ctx.projParentFVars.insert ld.fvarId (y, x)
+                else ctx.projParentFVars
               let ctx1 := { ctx with
                 varMap := ctx.varMap.insert ld.fvarId x
                 borrowedFVars := bFVars
                 borrowedRootFVars := bRoots
+                projParentFVars := projParents
                 uniqueHintFVars := uHints
                 unownedProjFVars := ctx.unownedProjFVars.insert ld.fvarId
               }
@@ -1576,22 +1667,18 @@ partial def translateToCore (d : Decl .impure)
             noteScalarBytes x (info.ssize + info.usize * 8)
           let mut preBinds : PreCode → PreCode := preWrap
           let mut cargs : List Verification.Arg := []
+          let mut argUniqs : List Bool := []
           for h : i in *...args.size do
             let sNode ← ensureSlotVar x i
-            let (ca, w) ← lowerCtorSlotArg ctx args[i] sNode
+            let (ca, w, isU) ← lowerCtorSlotArg ctx args[i] sNode
             preBinds := preBinds ∘ w
             cargs := cargs ++ [ca]
+            argUniqs := argUniqs ++ [isU]
           let own : Verification.ParamOwn := if ld.isUnique || isND || seedClaim then .unique else .shared
           let uHints := if own == .unique then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
-          let ctx := args.foldl (init := ctx) fun c a =>
-            match a with
-            | .fvar v =>
-              if c.persistentRootFVars.contains v && !c.incdFVars.contains v && !c.persistentFVars.contains v then
-                { c with persistentFVars := c.persistentFVars.insert v }
-              else c
-            | .erased => c
+          let ctx := consumeOwnedArgs ctx args
           let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x, uniqueHintFVars := uHints }
-          return preBinds (.letDecl x own (some x) (.ctor x info.cidx cargs) (← go ctx' k))
+          return preBinds (.letDecl x own (some x) (.ctor x info.cidx cargs argUniqs) (← go ctx' k))
         | .reset n y =>
           let yid := ctx.varMap.getD y 0
           let x ← mintVar ld.binderName true isND
@@ -1610,15 +1697,18 @@ partial def translateToCore (d : Decl .impure)
           markStructVar x
           let mut preBinds : PreCode → PreCode := preWrap
           let mut cargs : List Verification.Arg := []
+          let mut argUniqs : List Bool := []
           for h : i in *...args.size do
             let sNode ← ensureSlotVar x i
-            let (ca, w) ← lowerCtorSlotArg ctx args[i] sNode
+            let (ca, w, isU) ← lowerCtorSlotArg ctx args[i] sNode
             preBinds := preBinds ∘ w
             cargs := cargs ++ [ca]
+            argUniqs := argUniqs ++ [isU]
           let own : Verification.ParamOwn := if ld.isUnique || isND || seedClaim then .unique else .shared
           let uHints := if own == .unique then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
+          let ctx := consumeOwnedArgs ctx args
           let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x, uniqueHintFVars := uHints }
-          return preBinds (.letDecl x own (some x) (.reuse tid x info.cidx cargs) (← go ctx' k))
+          return preBinds (.letDecl x own (some x) (.reuse tid x info.cidx cargs argUniqs) (← go ctx' k))
         | .pap fn args =>
           let (ctx, preWrap) ← maybeDismantle ctx args k
           let (ctx, preWrap) ← writeBack ctx preWrap args
@@ -1647,6 +1737,7 @@ partial def translateToCore (d : Decl .impure)
           liftM (m := IO) <| calleesBox.set (cs.push {
             name := stubName, params := stubParams, resultOwn := .shared, resultTyNode? := none })
           let own : Verification.ParamOwn := if ld.isUnique then .unique else .shared
+          let ctx := consumeOwnedArgs ctx args
           let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
           return preBinds (.letDecl x own (some x) (.pap stubName papArgs) (← go ctx' k))
         | .fvar g args =>
@@ -1700,6 +1791,7 @@ partial def translateToCore (d : Decl .impure)
           liftM (m := IO) <| calleesBox.set (cs.push {
             name := stubName, params := stubParams, resultOwn := resOwn,
             resultTyNode? := if retObj then some x else none })
+          let ctx := consumeOwnedArgs ctx (#[.fvar g] ++ args)
           let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
           return preBinds (.letDecl x resOwn (if retObj then some x else none) (.call stubName callArgs) (← go ctx' k))
         | .fap f args =>
@@ -1711,7 +1803,7 @@ partial def translateToCore (d : Decl .impure)
               let ctx' := { ctx with
                 varMap := ctx.varMap.insert ld.fvarId x
                 persistentFVars := ctx.persistentFVars.insert ld.fvarId
-                persistentRootFVars := ctx.persistentRootFVars.insert ld.fvarId
+                persistentRootFVars := ctx.persistentRootFVars.insert ld.fvarId x
               }
               return .letDecl x .shared (some x) (.globalConst x) (← go ctx' k)
             else
@@ -1844,11 +1936,58 @@ partial def translateToCore (d : Decl .impure)
           let x ← mintVar ld.binderName retObj isND
           let stubName := s!"{f}@{x}"
           let mut preBinds : PreCode → PreCode := preWrap
+          let mut postChecks : PreCode → PreCode := id
           let mut callArgs : List Verification.Arg := []
           let mut stubParams : List (Nat × Option Nat × Verification.ParamOwn × Bool) := []
+          -- Detect downgradeable values passed to the same `.fap` as both a borrowed (`@&`) and
+          -- a non-unique consuming (owned) argument: `OwnershipCore` rejects same-call borrowed +
+          -- consumed aliasing (`NoConsumedCanon`), so check readability before and after the call
+          -- (catching missing `inc` via `E0001` post-call) while keeping `@*` / `nonDownVars` strict.
+          let curObjVars0 := (← get).objVars
+          let mut borrowFVars : FVarIdSet := {}
+          let mut sharedConsumeFVars : FVarIdSet := {}
+          let mut uniqConsumeFVars : FVarIdSet := {}
+          for h : i in *...args.size do
+            if let .fvar v := args[i] then
+              if curObjVars0.contains (ctx.varMap.getD v 0) then
+                let isBorrow := (ps[i]?.map (·.borrow)).getD false
+                let reqU ← calleeParamRequiresUnique f ps i
+                if isBorrow then borrowFVars := borrowFVars.insert v
+                else if reqU then uniqConsumeFVars := uniqConsumeFVars.insert v
+                else sharedConsumeFVars := sharedConsumeFVars.insert v
+          let mut aliasedBorrowConsume : FVarIdSet := {}
+          let mut aliasedDetachedOrigBorrow : Std.HashMap FVarId Nat := {}
+          for v in borrowFVars do
+            if sharedConsumeFVars.contains v && !uniqConsumeFVars.contains v &&
+                !ctx.nonDownVars.contains v && !ctx.persistentRootFVars.contains v &&
+                !ctx.scalarRefinedFVars.contains v then
+              match ctx.detachedProjOrig[v]? with
+              | some (origVid, 1) =>
+                if curObjVars0.contains origVid then
+                  aliasedDetachedOrigBorrow := aliasedDetachedOrigBorrow.insert v origVid
+                else
+                  aliasedBorrowConsume := aliasedBorrowConsume.insert v
+              | _ =>
+                aliasedBorrowConsume := aliasedBorrowConsume.insert v
+          for v in aliasedBorrowConsume do
+            let vid := ctx.varMap.getD v 0
+            let preProbe ← mintVar `_abPre false
+            let postProbe ← mintVar `_abPost false
+            preBinds := preBinds ∘ (fun inner => .letDecl preProbe .shared none (.isShared vid) inner)
+            postChecks := postChecks ∘ (fun inner => .letDecl postProbe .shared none (.isShared vid) inner)
           for h : i in *...args.size do
             let isBorrow := (ps[i]?.map (·.borrow)).getD false
             let reqU ← calleeParamRequiresUnique f ps i
+            if isBorrow then
+              if let .fvar v := args[i] then
+                if aliasedBorrowConsume.contains v then
+                  continue
+                if let some origVid := aliasedDetachedOrigBorrow[v]? then
+                  let pid ← mintVar `_p true
+                  unifyVars origVid pid
+                  stubParams := stubParams ++ [(pid, some pid, .borrowed, true)]
+                  callArgs := callArgs ++ [.var origVid]
+                  continue
             let curObjVars := (← get).objVars
             let argIsObj : Bool := match args[i] with
               | .fvar v => curObjVars.contains (ctx.varMap.getD v 0)
@@ -1878,15 +2017,9 @@ partial def translateToCore (d : Decl .impure)
             resultTyNode? := if retObj then some x else none
           })
           let uHints := if letOwn == .unique then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
-          let ctx := consumingArgs.foldl (init := ctx) fun c a =>
-            match a with
-            | .fvar v =>
-              if c.persistentRootFVars.contains v && !c.incdFVars.contains v && !c.persistentFVars.contains v then
-                { c with persistentFVars := c.persistentFVars.insert v }
-              else c
-            | .erased => c
+          let ctx := consumeOwnedArgs ctx consumingArgs
           let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x, uniqueHintFVars := uHints }
-          return preBinds (.letDecl x letOwn (if retObj then some x else none) (.call stubName callArgs) (← go ctx' k))
+          return preBinds (.letDecl x letOwn (if retObj then some x else none) (.call stubName callArgs) (postChecks (← go ctx' k)))
 
       | .jp jd k =>
         let jid ← mintVar jd.binderName false
@@ -1900,11 +2033,14 @@ partial def translateToCore (d : Decl .impure)
           let isObj := p.type.isPossibleRef
           let isND := isObj && ctx.nonDownVars.contains p.fvarId
           let seedClaim := isObj && !p.borrow && ctx.claimTracked.contains p.fvarId
+          let isReturnJpUniq :=
+            isObj && !p.borrow && d.resultOwn == .unique && jd.params.size == 1 &&
+            (match jd.value with | .return r => r == p.fvarId | _ => false)
           let pid ← mintVar p.binderName isObj isND
           let pOwn : Verification.ParamOwn :=
             if !isObj then .shared
             else if p.borrow then .borrowed
-            else if p.isUnique || isND || seedClaim then .unique
+            else if p.isUnique || isND || seedClaim || isReturnJpUniq then .unique
             else .shared
           if p.borrow then bodyBorrowed := bodyBorrowed.insert p.fvarId
           if pOwn == .unique then bodyUniqHints := bodyUniqHints.insert p.fvarId
@@ -1956,10 +2092,37 @@ partial def translateToCore (d : Decl .impure)
         let mut preBinds : PreCode → PreCode := wb
         let mut jargs : List Verification.Arg := []
         for h : i in *...jpArr.size do
-          let (_, pid, isObj, isBorrow) := jpArr[i]
+          let (pfv, pid, isObj, isBorrow) := jpArr[i]
           let rawArg := args.getD i .erased
           let pidOpt : Option Nat := match isObj with | true => some pid | false => none
-          let (ja, w) ← lowerArgFor ctx rawArg pidOpt isBorrow
+          -- Avoid UF slot poisoning when passing a known `Except.error` value into a join point
+          -- whose parameter may have a different `Except.ok` payload type.
+          let retagged? ← do
+            if isObj && !isBorrow then
+              if let .fvar v := rawArg then
+                if ctx.knownAltCtor[v]? == some ``Except.error && !ctx.nonDownVars.contains v then
+                  let vid := ctx.varMap.getD v 0
+                  if (← get).objVars.contains vid then
+                    let jUniq := ctx.uniqueHintFVars.contains pfv || ctx.nonDownVars.contains pfv
+                    let pOwn : Verification.ParamOwn := if jUniq then .unique else .shared
+                    let retVid ← mintVar `_retagJp true
+                    unifyVars retVid pid
+                    let spid ← mintVar `_rtArg true
+                    unifyVars spid vid
+                    let stubName := s!"__retag_err@{retVid}"
+                    let cs ← liftM (m := IO) calleesBox.get
+                    liftM (m := IO) <| calleesBox.set (cs.push {
+                      name := stubName, params := [(spid, some spid, pOwn, true)],
+                      resultOwn := pOwn, resultTyNode? := some retVid })
+                    pure (some (Verification.Arg.var retVid,
+                      fun inner => PreCode.letDecl retVid pOwn (some retVid) (.call stubName [.var vid]) inner))
+                  else pure none
+                else pure none
+              else pure none
+            else pure none
+          let (ja, w) ← match retagged? with
+            | some pair => pure pair
+            | none => lowerArgFor ctx rawArg pidOpt isBorrow
           preBinds := preBinds ∘ w
           jargs := jargs ++ [ja]
         let swapResetJp := jpErasedParamIdx.contains j && jargs.length == 2
@@ -2112,6 +2275,14 @@ partial def translateToCore (d : Decl .impure)
                 if info.cidx == 1 then { ctx with droppedResetTokens := ctx.droppedResetTokens.insert objVid }
                 else ctx
               | none => ctx
+            let armUsesDiscr := (codeFreeUses {} armBody).contains cs.discr
+            let isScalarDiscrArm := info.isScalar && discrIsObj && !ctx.nonDownVars.contains cs.discr
+            let armCtx :=
+              if isScalarDiscrArm && armUsesDiscr then
+                { armCtx with scalarRefinedFVars := armCtx.scalarRefinedFVars.insert cs.discr }
+              else if info.isRef then
+                { armCtx with knownAltCtor := armCtx.knownAltCtor.insert cs.discr info.name }
+              else armCtx
             let mut armPre ← go armCtx armBody
             if info.cidx == 0 then
               if let some (objFVar, objVid, extPairs) := resetExtracted? then
@@ -2119,21 +2290,29 @@ partial def translateToCore (d : Decl .impure)
                 for (s, cfv) in extPairs do
                   if trueArmUses.contains cfv && !armOsets.contains s then
                     let sNode ← ensureSlotVar objVid s
-                    let (ya, yw) ← lowerCtorSlotArg armCtx (.fvar cfv) sNode
+                    let (ya, yw, _) ← lowerCtorSlotArg armCtx (.fvar cfv) sNode
                     armPre := yw (.oset objVid s ya armPre)
             armPre := match resetDummyObj? with
               | some objVid => if dropResetDummy then .dec objVid 1 false armPre else armPre
               | none => armPre
             armPre :=
-              if info.isScalar && canAutoDropDiscr && !(codeFreeUses {} armBody).contains cs.discr then
+              if info.isScalar && canAutoDropDiscr &&
+                  (!armUsesDiscr || (!hasDecIn cs.discr armBody && !hasDelIn cs.discr armBody)) then
                 .dec did 1 false armPre
               else armPre
             preAlts := preAlts ++ [.ctorAlt info.cidx armPre]
           | .default armBody =>
             hasDefault := true
-            let armPre ← go ctx armBody
+            let armUsesDiscr := (codeFreeUses {} armBody).contains cs.discr
+            let isScalarDiscrArm := defaultIsScalar && discrIsObj && !ctx.nonDownVars.contains cs.discr
+            let armCtx :=
+              if isScalarDiscrArm && armUsesDiscr then
+                { ctx with scalarRefinedFVars := ctx.scalarRefinedFVars.insert cs.discr }
+              else ctx
+            let armPre ← go armCtx armBody
             let armPre :=
-              if defaultIsScalar && canAutoDropDiscr && !(codeFreeUses {} armBody).contains cs.discr then
+              if defaultIsScalar && canAutoDropDiscr &&
+                  (!armUsesDiscr || (!hasDecIn cs.discr armBody && !hasDelIn cs.discr armBody)) then
                 .dec did 1 false armPre
               else armPre
             preAlts := preAlts ++ [.defaultAlt armPre]
@@ -2144,6 +2323,24 @@ partial def translateToCore (d : Decl .impure)
 
       | .return x =>
         let (ctx, wb) ← writeBack ctx id #[.fvar x]
+        -- Returning a known `Except.error` scrutinee directly (`| Except.error => return x`)
+        -- changes only the phantom `Except.ok` type parameter; consume `x` without unifying
+        -- its `Except.ok` slot with `retTyNode?` so `@*`/secret payloads don't poison callers.
+        if let some rn := ctx.retTyNode? then
+          if ctx.knownAltCtor[x]? == some ``Except.error && !ctx.nonDownVars.contains x then
+            let xid := ctx.varMap.getD x 0
+            if (← get).objVars.contains xid then
+              let retOwn : Verification.ParamOwn := if d.resultOwn == .unique then .unique else .shared
+              let retVid ← mintVar `_retagRet true
+              unifyVars retVid rn
+              let spid ← mintVar `_rtArg true
+              unifyVars spid xid
+              let stubName := s!"__retag_err@{retVid}"
+              let cs ← liftM (m := IO) calleesBox.get
+              liftM (m := IO) <| calleesBox.set (cs.push {
+                name := stubName, params := [(spid, some spid, retOwn, true)],
+                resultOwn := retOwn, resultTyNode? := some retVid })
+              return wb (.letDecl retVid retOwn (some retVid) (.call stubName [.var xid]) (.ret retVid))
         let (ra, w) ← lowerArgFor ctx (.fvar x) ctx.retTyNode?
         match ra with
         | .var vid => return wb (w (.ret vid))
@@ -2163,12 +2360,7 @@ partial def translateToCore (d : Decl .impure)
         let xid := ctx.varMap.getD x 0
         let sNode ← ensureSlotVar xid slot
         let (ya, w) ← lowerArgFor ctx y (some sNode)
-        let ctx' := match y with
-          | .fvar v =>
-            if ctx.persistentRootFVars.contains v && !ctx.incdFVars.contains v && !ctx.persistentFVars.contains v then
-              { ctx with persistentFVars := ctx.persistentFVars.insert v }
-            else ctx
-          | .erased => ctx
+        let ctx' := consumeOwnedArgs ctx #[y]
         return preWrap (w (.oset xid slot ya (← go ctx' k)))
 
       | .sset x slot off y _ k =>
@@ -2232,12 +2424,54 @@ partial def translateToCore (d : Decl .impure)
           let ctx' := { ctx with
             varMap := ctx.varMap.insert x xOwned
             persistentFVars := ctx.persistentFVars.erase x
+            persistentOwnedRem := ctx.persistentOwnedRem.insert x n
             unownedProjFVars := ctx.unownedProjFVars.erase x
             incdFVars := if n > 1 then ctx.incdFVars.insert x else ctx.incdFVars
           }
           let k' ← go ctx' k
           let body := if n > 1 then .inc xOwned (n - 1) false k' else k'
           return .letDecl xOwned .unique (some xOwned) (.dummyObj xOwned) body
+        if let some rem := ctx.persistentOwnedRem[x]? then
+          if (← get).objVars.contains xid && n > 0 then
+            let ctx' := { ctx with
+              persistentOwnedRem := ctx.persistentOwnedRem.insert x (rem + n)
+              incdFVars := ctx.incdFVars.insert x
+            }
+            return .inc xid n false (← go ctx' k)
+        if ctx.unownedProjFVars.contains x && !ctx.uniqueHintFVars.contains x &&
+            !ctx.nonDownVars.contains x && !ctx.claimTracked.contains x &&
+            (← get).objVars.contains xid && n > 0 then
+          if let some (parentFVar, origProjVid) := ctx.projParentFVars[x]? then
+            if (← isPassedToJmpOrConsumed x k) then
+              let parentVid := ctx.varMap.getD parentFVar 0
+              let readChild ← mintVar `_shChildRead false
+              let xOwned ← mintVar `_shProj true
+              unifyVars xOwned origProjVid
+              markStructVar xOwned
+              let ctx' := { ctx with
+                varMap := ctx.varMap.insert x xOwned
+                unownedProjFVars := ctx.unownedProjFVars.erase x
+                incdProjFVars := ctx.incdProjFVars.insert x
+                detachedProjOrig := ctx.detachedProjOrig.insert x (origProjVid, n)
+                incdFVars := if n > 1 then ctx.incdFVars.insert x else ctx.incdFVars
+              }
+              let k' ← go ctx' k
+              let body := if n > 1 then .inc xOwned (n - 1) false k' else k'
+              let inner : PreCode :=
+                .letDecl readChild .shared none (.isShared origProjVid)
+                  (.letDecl xOwned .shared (some xOwned) (.dummySharedObj xOwned) body)
+              if (← get).objVars.contains parentVid then
+                let readParent ← mintVar `_shParentRead false
+                return .letDecl readParent .shared none (.isShared parentVid) inner
+              else
+                return inner
+        if let some (origProjVid, rem) := ctx.detachedProjOrig[x]? then
+          if (← get).objVars.contains xid && n > 0 then
+            let ctx' := { ctx with
+              detachedProjOrig := ctx.detachedProjOrig.insert x (origProjVid, rem + n)
+              incdFVars := ctx.incdFVars.insert x
+            }
+            return .inc xid n false (← go ctx' k)
         let wasOwned := !ctx.unownedProjFVars.contains x
         let ctx' := { ctx with
           unownedProjFVars := ctx.unownedProjFVars.erase x
@@ -2266,11 +2500,7 @@ partial def translateToCore (d : Decl .impure)
           if hadUnprom then
             modify fun st => { st with
               oprojInScope := st.oprojInScope.filter fun (_, _, pfv, _, _, _) => pfv != x }
-          let ctx' := { ctx with varMap := nextVarMap }
-          let ctx' :=
-            if n == 1 && ctx'.persistentRootFVars.contains x && !ctx'.incdFVars.contains x && !ctx'.persistentFVars.contains x then
-              { ctx' with persistentFVars := ctx'.persistentFVars.insert x }
-            else ctx'
+          let ctx' := consumeOwnedRef { ctx with varMap := nextVarMap } x n
           return .dec xid n p (unpromWraps (← go ctx' k))
         else
           go ctx k
@@ -2475,26 +2705,38 @@ partial def translateToCore (d : Decl .impure)
         let r := canonRoot node
         let tname := typeNameOfRoot r
         return .letDecl x .shared (.obj tname) (.fap s!"__mk_shared_{r}" []) k'
-      | .ctor node cidx args =>
+      | .ctor node cidx args argUniqs =>
         let r := canonRoot node
         let tname := typeNameOfRoot r
         let nb := match layoutsMap[r]? with | some l => l.numBytes | none => 8
-        let noUniqFields := match layoutsMap[r]? with
-          | some l => l.fields.all (fun (_, fown) => fown != .unique)
+        let allUniqFieldsMet := match layoutsMap[r]? with
+          | some l =>
+            (List.range l.fields.length).all fun idx =>
+              match l.fields[idx]? with
+              | some (_, .unique) => argUniqs[idx]?.getD true
+              | _ => true
           | none => true
-        let effOwn : Verification.ParamOwn := if own == .unique || noUniqFields then .unique else .shared
+        let effOwn : Verification.ParamOwn := if own == .unique || allUniqFieldsMet then .unique else .shared
         let (pargs, wrap) ← padCtorArgs r args
         return wrap (.letDecl x effOwn (.obj tname) (.ctor tname cidx pargs (List.replicate nb 0)) k')
       | .oproj slot src => return .letDecl x own ty (.oproj slot src) k'
       | .sproj off src => return .letDecl x own .scalar (.sproj off src) k'
       | .isShared src => return .letDecl x own .scalar (.isShared src) k'
       | .reset n src => return .letDecl x own ty (.reset n src) k'
-      | .reuse tok node cidx args =>
+      | .reuse tok node cidx args argUniqs =>
         let r := canonRoot node
         let tname := typeNameOfRoot r
         let nb := match layoutsMap[r]? with | some l => l.numBytes | none => 8
+        let allUniqFieldsMet := match layoutsMap[r]? with
+          | some l =>
+            (List.range l.fields.length).all fun idx =>
+              match l.fields[idx]? with
+              | some (_, .unique) => argUniqs[idx]?.getD true
+              | _ => true
+          | none => true
+        let effOwn : Verification.ParamOwn := if own == .unique || allUniqFieldsMet then .unique else .shared
         let (pargs, wrap) ← padCtorArgs r args
-        return wrap (.letDecl x own (.obj tname) (.reuse tok tname cidx pargs (List.replicate nb 0)) k')
+        return wrap (.letDecl x effOwn (.obj tname) (.reuse tok tname cidx pargs (List.replicate nb 0)) k')
       | .pap fn args => return .letDecl x own ty (.pap fn args) k'
       | .call fn args => return .letDecl x own ty (.fap fn args) k'
     | .jpDecl j ps body k =>
