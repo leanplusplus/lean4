@@ -261,8 +261,11 @@ jobs:
       - name: Configure build matrix
         id: set-matrix
         uses: actions/github-script@v9
+        env:
+          MACOS_RUNNER: ${{ (github.event.pull_request.head.repo.fork && '') || vars.MACOS_RUNNER }}
         with:
           script: |
+            const macosRunner = process.env.MACOS_RUNNER || "";
             const level = ${{ steps.set-level.outputs.check-level }};
             const fast = ${{ steps.set-level.outputs.fast }};
             const fsanitize = ${{ steps.set-level.outputs.fsanitize }};
@@ -406,7 +409,7 @@ jobs:
                 "enabled": isPushToMaster || level >= 2 || macos_arm || fork,
                 "test": level >= 2 || (fork && level >= 1),
                 // standard GH runner only comes with 7GB so use large runner if possible when running tests
-                "os": large && (fast || level >= 2) ? "nscloud-macos-sequoia-arm64-6x14" : "macos-15",
+                "os": large && (fast || level >= 2) ? "nscloud-macos-sequoia-arm64-6x14" : (macosRunner || "macos-15"),
                 "CMAKE_OPTIONS": "-DLEAN_INSTALL_SUFFIX=-darwin_aarch64",
                 "release": true,
                 "shell": "bash -euxo pipefail {0}",
