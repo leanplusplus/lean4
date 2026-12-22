@@ -148,3 +148,92 @@ def namedTwice (n : Nat) : Nat :=
   let b := mkB n
   let b1 := setTwo a b 1
   b1.size + b.size
+
+/-!
+Inline uniqueness contracts through join points: merging unique and shared branches, nested join
+points, aliased join-point arguments, and `@*` results returned through join points must all be
+checked rather than skipped.
+-/
+@[inline] def inlPushJp (b : @* ByteArray) (flag : Bool) : @* ByteArray :=
+  let v : UInt8 := if flag then 1 else 2
+  b.push v
+
+/--
+error: `inlPushJp` needs `b` unique (`@*`), but in `jpNestedInlineBad` the value passed may have another reference
+---
+error: the result of `inlPushJp` is declared unique (`@*`), but in `jpNestedInlineBad` it may have another reference
+-/
+#guard_msgs in
+def jpNestedInlineBad (f1 f2 : Bool) (n : Nat) : Nat :=
+  let b := mkB n
+  let r := if f1 then
+    let c := if f2 then b else mkB (n + 1)
+    inlPushJp c f2
+  else
+    mkB (n + 2)
+  r.size + b.size
+
+/--
+info: shared RC uniq:inlPushJp/b
+---
+info: 3
+-/
+#guard_msgs in
+#eval jpNestedInlineBad true true 4
+
+#guard_msgs in
+def jpNestedInlineOk (f1 f2 : Bool) (n : Nat) : Nat :=
+  let b := mkB n
+  let r := if f1 then
+    let c := if f2 then b else mkB (n + 1)
+    inlPushJp c f2
+  else
+    mkB (n + 2)
+  r.size
+
+/-- info: 2 -/
+#guard_msgs in
+#eval jpNestedInlineOk true true 4
+
+/--
+error: `inlPushJp` needs `b` unique (`@*`), but in `jpAliasPairBad` the value passed may have another reference
+---
+error: the result of `inlPushJp` is declared unique (`@*`), but in `jpAliasPairBad` it may have another reference
+-/
+#guard_msgs in
+def jpAliasPairBad (flag : Bool) (n : Nat) : Nat :=
+  let b := mkB n
+  let (x, y) := if flag then (b, b) else (mkB 1, mkB 2)
+  (inlPushJp x flag).size + y.size
+
+/--
+info: shared RC uniq:inlPushJp/b
+---
+info: 3
+-/
+#guard_msgs in
+#eval jpAliasPairBad true 4
+
+/--
+error: the result of `inlBadResultJp` is declared unique (`@*`), but in `inlBadResultJp` it may have another reference
+-/
+#guard_msgs in
+@[inline] def inlBadResultJp (flag : Bool) (b : ByteArray) : @* ByteArray :=
+  if flag then b else mkB 4
+
+/--
+error: the result of `inlBadResultJp` is declared unique (`@*`), but in `jpBadResultCaller` it may have another reference
+-/
+#guard_msgs in
+def jpBadResultCaller (flag : Bool) (n : Nat) : Nat :=
+  let b := mkB n
+  let r := inlBadResultJp flag b
+  (r.push 1).size + b.size
+
+/--
+info: shared RC uniq:inlBadResultJp/result
+---
+info: 3
+-/
+#guard_msgs in
+#eval jpBadResultCaller true 4
