@@ -64,16 +64,29 @@ jobs:
           pacboy: "make: python: cmake clang ccache gmp libuv openssl: git: zip: unzip: diffutils: binutils: tree: zstd tar:"
         if: runner.os == 'Windows'
       - name: Install Brew Packages
-        # without the update, the runner image's possibly outdated formula data considers its
-        # preinstalled versions up to date; skip it on Intel, where Homebrew no longer builds
-        # bottles, so updated formulae (and their dependency trees) would be built from source
         run: |
           PACKAGES=(ccache tree zstd coreutils gmp)
           if [[ "$(uname -m)" == arm64 ]]; then
+            # without the update, the runner image's possibly outdated formula data considers its
+            # preinstalled versions up to date
             brew update
-            PACKAGES+=(libuv openssl@4)
+            brew install "${PACKAGES[@]}" libuv openssl@4
+          else
+            # Homebrew no longer builds bottles for Intel, so current formulae (and their dependency
+            # trees) would be built from source for hours. Pin the formula data to a commit whose
+            # bottles still cover Intel, as leanprover/lean4#17197 does.
+            core_rev=383a017d079e4185ddeba11b321cc2e71d92e062
+            core="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
+            if [[ ! -d "$core/.git" ]]; then
+              mkdir -p "$core"
+              git -C "$core" init -q
+              git -C "$core" remote add origin https://github.com/Homebrew/homebrew-core
+            fi
+            git -C "$core" fetch -q --depth 1 origin "$core_rev"
+            git -C "$core" checkout -q --detach "$core_rev"
+            HOMEBREW_NO_INSTALL_FROM_API=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 \
+              HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install "${PACKAGES[@]}"
           fi
-          brew install "${PACKAGES[@]}"
         if: runner.os == 'macOS'
       - name: Restore OpenSSL
         id: restore-openssl
