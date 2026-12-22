@@ -115,6 +115,8 @@ for hdr in swap_loop_matches:
 # scalar `.stackLocal` functions (including opted-in tail-recursive `lean_test_rec_optin_stack_temp`!).
 cmd = ["clang", "-x", "c", "-O3", "-DNDEBUG"]
 if sys.platform == "darwin":
+    # Xcode's clang, not the one a release build bundles on `PATH`, which cannot find its own headers
+    cmd[0:1] = ["xcrun", "clang"]
     sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
     cmd += ["--target=x86_64-apple-macos11", "-isysroot", sdk]
 else:
