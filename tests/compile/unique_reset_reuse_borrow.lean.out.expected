@@ -1,0 +1,10 @@
+sneak_box=(5,15)
+sneak_nested=(5,15)
+sneak_pap=(5,15)
+sneak_mixed_jp=(5,15)|uniq=15
+sneak_branch_retain=(5,15)
+sneak_closure=(5,15)
+unique_box=(15,6)
+unique_lending=(21,6)
+unique_jp=(15,30)
+unique_nested_handoff=(15,6)

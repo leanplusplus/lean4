@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Compiler.LCNF.PassManager
+import Lean.Compiler.LCNF.PhaseExt
 import Lean.Compiler.LCNF.StackAlloc
 import Lean.Compiler.LCNF.ToImpureType
 import Lean.Compiler.LCNF.Uniqueness.Instrument
@@ -204,16 +205,74 @@ def collectSucceedingSets (target : FVarId) (k : Code .impure) :
 structure UniqueTrack where
   uniqueVars : FVarIdHashSet := {}
   oprojParent : Std.HashMap FVarId FVarId := {}
+  oprojChildren : Std.HashMap FVarId (Array FVarId) := {}
+  oprojSeen : Std.HashMap (FVarId × Nat) FVarId := {}
   incSeen : FVarIdHashSet := {}
   downgraded : FVarIdHashSet := {}
   pendingHandoff : Std.HashMap FVarId FVarId := {}
 
-def UniqueTrack.join (a b : UniqueTrack) : UniqueTrack where
-  uniqueVars := b.uniqueVars.fold (init := a.uniqueVars) (·.insert ·)
-  oprojParent := b.oprojParent.fold (init := a.oprojParent) (·.insert · ·)
-  incSeen := b.incSeen.fold (init := a.incSeen) (·.insert ·)
-  downgraded := b.downgraded.fold (init := a.downgraded) (·.insert ·)
-  pendingHandoff := b.pendingHandoff.fold (init := a.pendingHandoff) (·.insert · ·)
+/-- Downgrade `x` and all transitively projected `oproj` children, cancelling any pending handoffs. -/
+partial def UniqueTrack.downgradeVar (tr : UniqueTrack) (x : FVarId) : UniqueTrack :=
+  (go {} tr x).2
+where
+  go (visited : FVarIdHashSet) (tr : UniqueTrack) (v : FVarId) : FVarIdHashSet × UniqueTrack :=
+    if visited.contains v then
+      (visited, tr)
+    else
+      let visited := visited.insert v
+      let tr := { tr with
+        downgraded := tr.downgraded.insert v
+        pendingHandoff := tr.pendingHandoff.erase v }
+      match tr.oprojChildren[v]? with
+      | none => (visited, tr)
+      | some cs => cs.foldl (init := (visited, tr)) fun (vis, acc) c => go vis acc c
+
+def UniqueTrack.downgradeArg (tr : UniqueTrack) : Arg .impure → UniqueTrack
+  | .fvar x => tr.downgradeVar x
+  | .erased => tr
+
+/-- Return `true` iff `anc` is a strict `oproj` ancestor of `desc`. -/
+def isOprojAncestor (oprojParent : Std.HashMap FVarId FVarId) (anc desc : FVarId) : Bool := Id.run do
+  let mut cur := desc
+  let mut seen : FVarIdHashSet := {}
+  while !seen.contains cur do
+    seen := seen.insert cur
+    match oprojParent[cur]? with
+    | some par =>
+      if par == anc then return true
+      cur := par
+    | none => break
+  return false
+
+def UniqueTrack.join (a b : UniqueTrack) : UniqueTrack := Id.run do
+  let uniqueVars := a.uniqueVars.fold (init := ({} : FVarIdHashSet)) fun acc x =>
+    if b.uniqueVars.contains x then acc.insert x else acc
+  let oprojParent := b.oprojParent.fold (init := a.oprojParent) (·.insert · ·)
+  let oprojChildren := b.oprojChildren.fold (init := a.oprojChildren) fun acc p cs =>
+    let prev := acc.getD p #[]
+    let merged := cs.foldl (init := prev) fun arr c => if arr.contains c then arr else arr.push c
+    acc.insert p merged
+  let incSeen := b.incSeen.fold (init := a.incSeen) (·.insert ·)
+  let mut downgraded := b.downgraded.fold (init := a.downgraded) (·.insert ·)
+  let mut oprojSeen := a.oprojSeen
+  for (k, v) in b.oprojSeen do
+    match oprojSeen[k]? with
+    | some prev =>
+      if prev != v then
+        downgraded := downgraded.insert prev |>.insert v
+    | none =>
+      oprojSeen := oprojSeen.insert k v
+  let mut pendingHandoff := a.pendingHandoff
+  for (child, par) in b.pendingHandoff do
+    match pendingHandoff[child]? with
+    | some prev =>
+      if prev != par then
+        downgraded := downgraded.insert child
+        pendingHandoff := pendingHandoff.erase child
+    | none =>
+      pendingHandoff := pendingHandoff.insert child par
+  pendingHandoff := downgraded.fold (init := pendingHandoff) (·.erase ·)
+  return { uniqueVars, oprojParent, oprojChildren, oprojSeen, incSeen, downgraded, pendingHandoff }
 
 structure UniqueResetScan where
   uniqueResets : FVarIdHashSet := {}
@@ -222,7 +281,8 @@ structure UniqueResetScan where
 
 /--
 Collect `reset` `LetDecl.fvarId`s whose target is statically unique (`own == .unique`) and has not
-been downgraded by an `inc` (except a single-owner `oproj` handoff whose parent was already dropped).
+been downgraded by an `inc`, a non-lending `.fap` call/borrow, a `.pap`/closure/ctor/oset escape,
+or a join-point alias (except a single-owner `oproj` handoff whose parent was already dropped).
 -/
 partial def collectUniqueResets (decl : Decl .impure) (code : Code .impure)
     (sccNames : NameSet := ({} : NameSet).insert decl.name)
@@ -239,15 +299,24 @@ partial def collectUniqueResets (decl : Decl .impure) (code : Code .impure)
   let (_, scan) ← (visit init code).run {}
   return scan.uniqueResets
 where
-  visit (tr : UniqueTrack) (c : Code .impure) : StateM UniqueResetScan Unit := do
+  visit (tr : UniqueTrack) (c : Code .impure) : StateRefT UniqueResetScan CompilerM Unit := do
     match c with
     | .let ld k =>
       let mut tr := tr
-      if ld.isUnique then
+      if ld.isUnique && !(ld.value matches .fap _ #[]) then
         tr := { tr with uniqueVars := tr.uniqueVars.insert ld.fvarId }
       match ld.value with
-      | .oproj _ parent _ =>
-        tr := { tr with oprojParent := tr.oprojParent.insert ld.fvarId parent }
+      | .oproj i parent _ =>
+        tr := { tr with
+          oprojParent := tr.oprojParent.insert ld.fvarId parent
+          oprojChildren := tr.oprojChildren.insert parent ((tr.oprojChildren.getD parent #[]).push ld.fvarId) }
+        match tr.oprojSeen[(parent, i)]? with
+        | some prev =>
+          tr := (tr.downgradeVar prev).downgradeVar ld.fvarId
+        | none =>
+          tr := { tr with oprojSeen := tr.oprojSeen.insert (parent, i) ld.fvarId }
+        if !tr.uniqueVars.contains parent || tr.downgraded.contains parent then
+          tr := tr.downgradeVar ld.fvarId
       | .fap f args =>
         if f == ``dbgTraceIfShared then
           if let some (Arg.fvar orig) := args[2]? then
@@ -255,54 +324,141 @@ where
               tr := { tr with downgraded := tr.downgraded.insert ld.fvarId }
             if let some par := tr.pendingHandoff[orig]? then
               tr := { tr with pendingHandoff := tr.pendingHandoff.insert ld.fvarId par }
+            tr := { tr with
+              downgraded := tr.downgraded.insert orig
+              pendingHandoff := tr.pendingHandoff.erase orig }
+          else
+            for a in args do
+              tr := tr.downgradeArg a
+        else
+          let sig? ← getImpureSignature? f
+          for h : i in 0...args.size do
+            if let .fvar y := args[i] then
+              let borrowed := (sig?.bind (·.params[i]?)).any (·.borrow)
+              unless borrowed && (← Uniqueness.lendsAt {} f i) do
+                tr := tr.downgradeVar y
       | .reset _ orig =>
         if tr.uniqueVars.contains orig && !tr.downgraded.contains orig && !tr.pendingHandoff.contains orig then
           modify fun s => { s with uniqueResets := s.uniqueResets.insert ld.fvarId }
-          tr := { tr with uniqueVars := tr.uniqueVars.insert ld.fvarId }
-      | _ => pure ()
+          tr := { tr with
+            uniqueVars := tr.uniqueVars.insert ld.fvarId
+            downgraded := tr.downgraded.insert orig
+            pendingHandoff := tr.pendingHandoff.erase orig
+            oprojChildren := tr.oprojChildren.erase orig }
+        else
+          tr := tr.downgradeVar orig
+      | .reuse tok _ _ args =>
+        tr := tr.downgradeVar tok
+        for a in args do
+          tr := tr.downgradeArg a
+      | .ctor _ args | .pap _ args =>
+        for a in args do
+          tr := tr.downgradeArg a
+      | .fvar f args =>
+        if args.isEmpty then
+          if tr.downgraded.contains f || !tr.uniqueVars.contains f then
+            tr := tr.downgradeVar ld.fvarId
+          else if let some par := tr.pendingHandoff[f]? then
+            tr := { tr with pendingHandoff := tr.pendingHandoff.insert ld.fvarId par }
+        tr := tr.downgradeVar f
+        for a in args do
+          tr := tr.downgradeArg a
+      | .box _ y | .unbox y =>
+        tr := tr.downgradeVar y
+      | .uproj _ _ | .sproj _ _ _ | .lit _ | .erased | .isShared _ =>
+        pure ()
       visit tr k
     | .inc x n _ _ k =>
       let tr :=
-        if n == 1 && !tr.incSeen.contains x then
+        if n == 1 && !tr.incSeen.contains x && !tr.downgraded.contains x then
           match tr.oprojParent[x]? with
           | some parent =>
-            if tr.uniqueVars.contains parent && !tr.downgraded.contains parent then
+            if tr.uniqueVars.contains parent && !tr.downgraded.contains parent &&
+                !tr.pendingHandoff.contains parent then
               { tr with
                 incSeen := tr.incSeen.insert x
                 pendingHandoff := tr.pendingHandoff.insert x parent }
             else
-              { tr with incSeen := tr.incSeen.insert x, downgraded := tr.downgraded.insert x }
+              { tr with incSeen := tr.incSeen.insert x }.downgradeVar x
           | none =>
-            { tr with incSeen := tr.incSeen.insert x, downgraded := tr.downgraded.insert x }
+            { tr with incSeen := tr.incSeen.insert x }.downgradeVar x
         else
-          { tr with
-            incSeen := tr.incSeen.insert x
-            downgraded := tr.downgraded.insert x
-            pendingHandoff := tr.pendingHandoff.erase x }
+          { tr with incSeen := tr.incSeen.insert x }.downgradeVar x
       visit tr k
-    | .dec x _ _ _ _ k | .del x k =>
-      let pending := tr.pendingHandoff.fold (init := ({} : Std.HashMap FVarId FVarId)) fun acc child par =>
-        if par == x then acc else acc.insert child par
-      visit { tr with pendingHandoff := pending } k
+    | .dec x n _ _ _ k =>
+      let tr :=
+        if n == 1 && !tr.downgraded.contains x && !tr.pendingHandoff.contains x then
+          let pending := tr.pendingHandoff.fold (init := ({} : Std.HashMap FVarId FVarId)) fun acc child par =>
+            if par == x then acc else acc.insert child par
+          { tr with
+            downgraded := tr.downgraded.insert x
+            pendingHandoff := pending.erase x
+            oprojChildren := tr.oprojChildren.erase x }
+        else
+          tr.downgradeVar x
+      visit tr k
+    | .del x k =>
+      let tr :=
+        if !tr.downgraded.contains x && !tr.pendingHandoff.contains x then
+          let pending := tr.pendingHandoff.fold (init := ({} : Std.HashMap FVarId FVarId)) fun acc child par =>
+            if par == x then acc else acc.insert child par
+          { tr with
+            downgraded := tr.downgraded.insert x
+            pendingHandoff := pending.erase x
+            oprojChildren := tr.oprojChildren.erase x }
+        else
+          tr.downgradeVar x
+      visit tr k
     | .jp jpDecl k =>
       modify fun s => { s with jpParams := s.jpParams.insert jpDecl.fvarId jpDecl.params }
       visit tr k
-      let jpTr := ((← get).jpTracks[jpDecl.fvarId]?).getD tr
-      let mut jpTr := jpTr
-      for p in jpDecl.params do
-        if p.isUnique then
-          jpTr := { jpTr with uniqueVars := jpTr.uniqueVars.insert p.fvarId }
-      visit jpTr jpDecl.value
+      let jpTr? := (← get).jpTracks[jpDecl.fvarId]?
+      modify fun s => { s with jpTracks := s.jpTracks.erase jpDecl.fvarId }
+      if StackAlloc.codeJumpsTo jpDecl.fvarId jpDecl.value then
+        visit {} jpDecl.value
+      else if let some jpTr := jpTr? then
+        visit jpTr jpDecl.value
     | .jmp jpId args =>
       let mut tr := tr
+      let mut counts : Std.HashMap FVarId Nat := {}
+      let mut argSet : FVarIdHashSet := {}
+      for a in args do
+        if let .fvar x := a then
+          counts := counts.insert x (counts.getD x 0 + 1)
+          argSet := argSet.insert x
+      let mut paramUniq : Array FVarId := #[]
+      let mut paramDown : Array FVarId := #[]
+      let mut paramPending : Array (FVarId × FVarId) := #[]
       if let some params := (← get).jpParams[jpId]? then
         for h : i in 0...params.size do
-          if let some (.fvar x) := args[i]? then
-            let p := params[i]
-            if tr.downgraded.contains x then
-              tr := { tr with downgraded := tr.downgraded.insert p.fvarId }
-            if let some par := tr.pendingHandoff[x]? then
-              tr := { tr with pendingHandoff := tr.pendingHandoff.insert p.fvarId par }
+          let p := params[i]
+          match args[i]? with
+          | some (.fvar x) =>
+            let hasAncestor := args.any fun
+              | .fvar y => y != x && (isOprojAncestor tr.oprojParent y x || isOprojAncestor tr.oprojParent x y)
+              | .erased => false
+            let aliased := counts.getD x 0 > 1 || hasAncestor
+            if !p.borrow && !aliased && tr.uniqueVars.contains x && !tr.downgraded.contains x then
+              paramUniq := paramUniq.push p.fvarId
+              if let some par := tr.pendingHandoff[x]? then
+                if argSet.contains par then
+                  paramDown := paramDown.push p.fvarId
+                else
+                  paramPending := paramPending.push (p.fvarId, par)
+            else
+              paramDown := paramDown.push p.fvarId
+          | _ =>
+            paramDown := paramDown.push p.fvarId
+      -- Kill/downgrade all passed arguments (and their projected children) in the outer track so
+      -- a `jp` parameter (including borrowed params) cannot alias a still-unique outer variable.
+      for a in args do
+        tr := tr.downgradeArg a
+      for fv in paramUniq do
+        tr := { tr with uniqueVars := tr.uniqueVars.insert fv }
+      for fv in paramDown do
+        tr := { tr with downgraded := tr.downgraded.insert fv }
+      for (fv, par) in paramPending do
+        tr := { tr with pendingHandoff := tr.pendingHandoff.insert fv par }
       modify fun s =>
         let merged := match s.jpTracks[jpId]? with
           | some prev => prev.join tr
@@ -311,7 +467,9 @@ where
     | .cases cs =>
       for alt in cs.alts do
         visit tr alt.getCode
-    | .uset (k := k) .. | .sset (k := k) .. | .setTag (k := k) .. | .oset (k := k) .. =>
+    | .oset _ _ y k =>
+      visit (tr.downgradeArg y) k
+    | .uset (k := k) .. | .sset (k := k) .. | .setTag (k := k) .. =>
       visit tr k
     | .return .. | .unreach .. => pure ()
 
