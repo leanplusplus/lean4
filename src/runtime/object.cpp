@@ -756,6 +756,8 @@ extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
 
 LEAN_THREAD_PTR(lean_task_object, g_current_task_object);
 
+static void mark_mt_shared_only(object * o);
+
 static lean_task_imp * alloc_task_imp(obj_arg c, unsigned prio, bool keep_alive) {
     lean_task_imp * imp = (lean_task_imp*)lean_alloc_small_object(sizeof(lean_task_imp));
     imp->m_closure     = c;
@@ -952,7 +954,11 @@ class task_manager {
     }
 
     void resolve_core(unique_lock<mutex> & lock, lean_task_object * t, object * v) {
-        mark_mt(v);
+        if (t->m_header.m_other == 1) {
+            mark_mt_shared_only(v);
+        } else {
+            mark_mt(v);
+        }
         /* Extract everything from `t` before setting m_value.  Once m_value
            is set, lock-free readers (lean_task_get) can observe the result,
            drop their last ref, and free `t` — so `t` must not be accessed
@@ -1218,6 +1224,80 @@ static lean_task_object * alloc_task(obj_arg c, unsigned prio, bool keep_alive) 
     return o;
 }
 
+static void mark_mt_shared_only(object * o) {
+#ifndef LEAN_MULTI_THREAD
+    (void)o;
+    return;
+#else
+    if (lean_is_scalar(o) || !is_unshared(o)) return;
+    buffer<object*> todo;
+    todo.push_back(o);
+    while (!todo.empty()) {
+        object * cur = todo.back();
+        todo.pop_back();
+        if (lean_is_scalar(cur) || !is_unshared(cur)) continue;
+        if (lean_internal_get_rc(cur) != 1) {
+            // Shared with another holder (m_rc > 1 or stuck ST): must promote to MT atomic RC.
+            lean_mark_mt(cur);
+            continue;
+        }
+        // Exclusively owned (m_rc == 1): keep single-threaded RC across the happens-before handoff.
+        // Still inspect child pointers so any non-@* shared field (m_rc > 1) is promoted to MT.
+        uint8_t tag = lean_ptr_tag(cur);
+        if (tag <= LeanMaxCtorTag) {
+            object ** it  = lean_ctor_obj_cptr(cur);
+            object ** end = it + lean_ctor_num_objs(cur);
+            for (; it != end; ++it) todo.push_back(*it);
+        } else {
+            switch (tag) {
+            case LeanScalarArray:
+            case LeanString:
+            case LeanMPZ:
+                break;
+            case LeanArray: {
+                object ** it  = lean_array_cptr(cur);
+                object ** end = it + lean_array_size(cur);
+                for (; it != end; ++it) todo.push_back(*it);
+                break;
+            }
+            case LeanClosure: {
+                object ** it  = lean_closure_arg_cptr(cur);
+                object ** end = it + lean_closure_num_fixed(cur);
+                for (; it != end; ++it) todo.push_back(*it);
+                break;
+            }
+            case LeanExternal:
+            case LeanTask:
+            case LeanPromise:
+            case LeanThunk:
+            case LeanRef:
+            default:
+                lean_mark_mt(cur);
+                break;
+            }
+        }
+    }
+#endif
+}
+
+static obj_res task_spawn_unique_fn(obj_arg fn, obj_arg arg, obj_arg) {
+    return lean_apply_1(fn, arg);
+}
+
+static lean_task_object * alloc_task_unique(obj_arg c, unsigned prio, bool keep_alive, bool unique_result) {
+    // Caller has already marked `fn` MT and promoted only shared children of `arg`.
+    // The Task wrapper itself gets an MT header (`m_rc == -1`) so it remains thread-safe.
+    lean_task_object * o = (lean_task_object*)lean_alloc_small_object(sizeof(lean_task_object));
+    lean_set_task_header((lean_object*)o);
+    if (unique_result)
+        o->m_header.m_other = 1;
+    o->m_value = nullptr;
+    o->m_imp   = alloc_task_imp(c, prio, keep_alive);
+    if (keep_alive)
+        lean_inc_ref((lean_object*)o);
+    return o;
+}
+
 static lean_task_object * alloc_task(obj_arg v) {
     lean_task_object * o = (lean_task_object*)lean_alloc_small_object(sizeof(lean_task_object));
     lean_set_st_header((lean_object*)o, LeanTask, 0);
@@ -1235,6 +1315,47 @@ extern "C" LEAN_EXPORT obj_res lean_task_spawn_core(obj_arg c, unsigned prio, bo
         g_task_manager->enqueue(new_task);
         return (lean_object*)new_task;
     }
+}
+
+static obj_res lean_task_spawn_unique_impl(obj_arg arg, obj_arg fn, unsigned prio, bool keep_alive, bool unique_result) {
+    if (!g_task_manager) {
+        return lean_task_pure(apply_1(fn, arg));
+    } else {
+        lean_mark_mt(fn);
+        mark_mt_shared_only(arg);
+        object * c = lean_alloc_closure((void*)task_spawn_unique_fn, 3, 2);
+        lean_closure_set(c, 0, fn);
+        lean_closure_set(c, 1, arg);
+        lean_task_object * new_task = alloc_task_unique(c, prio, keep_alive, unique_result);
+        g_task_manager->enqueue(new_task);
+        return (lean_object*)new_task;
+    }
+}
+
+extern "C" LEAN_EXPORT obj_res lean_task_spawn_unique_core(obj_arg arg, obj_arg fn, unsigned prio, bool keep_alive) {
+    return lean_task_spawn_unique_impl(arg, fn, prio, keep_alive, /* unique_result */ false);
+}
+
+extern "C" LEAN_EXPORT obj_res lean_task_spawn_unique(obj_arg arg, obj_arg fn, obj_arg prio) {
+    return lean_task_spawn_unique_impl(arg, fn, lean_task_prio_of_nat(prio), /* keep_alive */ false, /* unique_result */ false);
+}
+
+extern "C" LEAN_EXPORT obj_res lean_unique_task_spawn(obj_arg arg, obj_arg fn, obj_arg prio) {
+    return lean_task_spawn_unique_impl(arg, fn, lean_task_prio_of_nat(prio), /* keep_alive */ false, /* unique_result */ true);
+}
+
+extern "C" LEAN_EXPORT obj_res lean_unique_task_take(obj_arg t) {
+    object * r = lean_task_get(t);
+    if (lean_internal_get_rc(t) == -1 || lean_is_exclusive(t)) {
+        lean_to_task(t)->m_value = nullptr;
+        free_task(lean_to_task(t));
+        return r;
+    }
+    // Defensive fallback if `t` was somehow duplicated via `unsafeCast`:
+    lean_mark_mt(r);
+    lean_inc(r);
+    lean_dec(t);
+    return r;
 }
 
 extern "C" LEAN_EXPORT obj_res lean_task_pure(obj_arg a) {

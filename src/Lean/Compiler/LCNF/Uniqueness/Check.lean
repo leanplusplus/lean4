@@ -106,6 +106,124 @@ private def writtenName : Name → Name
   | .str p "_redArg" => p
   | n => n
 
+/-- Whether `f` is a unique-transfer task-spawning primitive (`Task.spawnUnique` / `UniqueTask.spawn` / `BaseIO.asTaskUnique`). -/
+private def isUniqueTaskSpawn (f : Name) : Bool :=
+  f == ``Task.spawnUnique || f == ``UniqueTask.spawn || f == ``BaseIO.asTaskUnique
+
+/--
+Collect `FVarId`s used at most once in `code`, exclusively as the callback (`args[3]`) of a full
+`Task.spawnUnique`, `UniqueTask.spawn`, or `BaseIO.asTaskUnique` call — or passed once into a
+captured parameter of a batch-local callback helper whose body uses that parameter exclusively as
+a unique task callback (as produced when `lambdaLifting` hoists nested task lambdas).
+-/
+private partial def collectUniqueTaskCallbacks (batch : Array (Decl .pure)) (code : ACode) :
+    FVarIdSet := Id.run do
+  -- Record every variable's total use sites: (fvarId -> array of `(ownerFnVar?, ownerDeclName?, paramIdx?)`).
+  -- Any var used anywhere outside a single task-cb or single-use nested-cb-forwarding slot is excluded.
+  let rec directCbs (c : ACode) (cb o : FVarIdSet) : FVarIdSet × FVarIdSet :=
+    let addOtherArgs (o : FVarIdSet) (args : Array (Arg .pure)) : FVarIdSet :=
+      args.foldl (init := o) fun o a => match a with | .fvar x => o.insert x | _ => o
+    match c with
+    | .let decl _ k =>
+      let (cb, o) := match decl.value with
+        | .const f _ args =>
+          if isUniqueTaskSpawn f && args.size >= 5 then
+            Id.run do
+              let mut cb := cb
+              let mut o := o
+              for h : i in *...args.size do
+                if let .fvar x := args[i] then
+                  if i == 3 then
+                    if hasVar cb x then o := o.insert x else cb := cb.insert x
+                  else
+                    o := o.insert x
+              return (cb, o)
+          else
+            (cb, addOtherArgs o args)
+        | .fvar f args => (cb, addOtherArgs (o.insert f) args)
+        | .proj _ _ x => (cb, o.insert x)
+        | .lit _ | .erased => (cb, o)
+      directCbs k cb o
+    | .fn _ captured _ k =>
+      let o := captured.foldl (init := o) fun o x => o.insert x
+      directCbs k cb o
+    | .jp _ _ body k =>
+      let (cb, o) := directCbs body cb o
+      directCbs k cb o
+    | .jmp _ args => (cb, addOtherArgs o args)
+    | .cases _ discr alts =>
+      let o := o.insert discr
+      alts.foldl (init := (cb, o)) fun (cb, o) (_, alt) => directCbs alt cb o
+    | .ret x => (cb, o.insert x)
+    | .unreach => (cb, o)
+  let rec collectBindings (c : ACode) (m : FVarIdMap (Name × Array (Arg .pure))) :
+      FVarIdMap (Name × Array (Arg .pure)) :=
+    match c with
+    | .let decl _ k =>
+      let m := match decl.value with
+        | .const f _ args => m.insert decl.fvarId (f, args)
+        | _ => m
+      collectBindings k m
+    | .fn _ _ _ k => collectBindings k m
+    | .jp _ _ body k => collectBindings k (collectBindings body m)
+    | .cases _ _ alts => alts.foldl (init := m) fun m (_, alt) => collectBindings alt m
+    | .jmp .. | .ret _ | .unreach => m
+  let rec countUses (c : ACode) (counts : FVarIdMap Nat) : FVarIdMap Nat :=
+    let bump (m : FVarIdMap Nat) (x : FVarId) : FVarIdMap Nat := m.insert x (m.getD x 0 + 1)
+    let bumpArgs (m : FVarIdMap Nat) (args : Array (Arg .pure)) : FVarIdMap Nat :=
+      args.foldl (init := m) fun m a => match a with | .fvar x => bump m x | _ => m
+    match c with
+    | .let decl _ k =>
+      let counts := match decl.value with
+        | .const _ _ args => bumpArgs counts args
+        | .fvar f args => bumpArgs (bump counts f) args
+        | .proj _ _ x => bump counts x
+        | .lit _ | .erased => counts
+      countUses k counts
+    | .fn _ captured _ k =>
+      let counts := captured.foldl (init := counts) fun m x => bump m x
+      countUses k counts
+    | .jp _ _ body k => countUses k (countUses body counts)
+    | .jmp _ args => bumpArgs counts args
+    | .cases _ discr alts =>
+      let counts := bump counts discr
+      alts.foldl (init := counts) fun m (_, alt) => countUses alt m
+    | .ret x => bump counts x
+    | .unreach => counts
+  let (cb0, o0) := directCbs code {} {}
+  let mut out : FVarIdSet := {}
+  for x in cb0 do
+    unless hasVar o0 x do
+      out := out.insert x
+  if out.isEmpty then return out
+  let bindings := collectBindings code {}
+  let useCounts := countUses code {}
+  -- Fixpoint: if `v ∈ out` is `let v := hdecl capArgs` where `hdecl` is a batch-local helper whose
+  -- body uses `hdecl.params[i]` exclusively as a unique task callback, and `capArgs[i] = .fvar a`
+  -- has `useCounts[a] == 1`, then `a` is also exclusively a unique task callback.
+  let mut work : List FVarId := out.toList
+  while !work.isEmpty do
+    let v :: rest := work | break
+    work := rest
+    let some (fnName, capArgs) := bindings.get? v | continue
+    let some hdecl := batch.find? (·.name == fnName) | continue
+    let .code hcode := hdecl.value | continue
+    let (hacode, _) := annotate {} hcode
+    let innerCbs := collectUniqueTaskCallbacks batch hacode
+    for h : i in *...capArgs.size do
+      if let .fvar a := capArgs[i] then
+        if let some p := hdecl.params[i]? then
+          if hasVar innerCbs p.fvarId && useCounts.getD a 0 == 1 && !hasVar out a then
+            out := out.insert a
+            work := a :: work
+  return out
+
+/-- A callback deferred until its unique `Task.spawnUnique` / `UniqueTask.spawn` / `BaseIO.asTaskUnique` call site. -/
+inductive PendingTaskFn where
+  | helper (decl : Decl .pure) (foreign : Bool) (capArgs : Array (Arg .pure))
+  | localFun (params : Array (Param .pure)) (body : ACode)
+  | known (name : Name) (contract : Contract) (capCount : Nat)
+
 structure Ctx where
   /-- The declaration being judged, by the name its author gave it. -/
   root : Name
@@ -117,6 +235,8 @@ structure Ctx where
   lamStack : List Name := []
   /-- Inside a helper of another batch, whose constants are already hoisted. -/
   foreign : Bool := false
+  /-- Function values used exclusively as the callback of a unique task spawn in this frame. -/
+  uniqueTaskFns : FVarIdSet := {}
 
 /-- A verdict against the program, with what is known about where in the source it arose. -/
 structure Err where
@@ -153,6 +273,7 @@ structure St where
   closed : FVarIdSet := {}
   acodes : NameMap ACode := {}
   foreignDecls : NameMap (Option (Decl .pure)) := {}
+  pendingTaskFns : FVarIdMap PendingTaskFn := {}
 
 abbrev M := ReaderT Ctx <| StateRefT St CompilerM
 
@@ -627,7 +748,89 @@ private def helperACode (decl : Decl .pure) : M (Option ACode) := do
   modify fun s => { s with acodes := s.acodes.insert decl.name a }
   return some a
 
+/--
+Build a fresh shape in the current `lambdaFrame` for the uniquely transferred `@*` payload of
+`Task.spawnUnique` / `BaseIO.asTaskUnique`. Every position that was sole and unescaped on the
+sending thread stays unique (fresh unescaped token) in the receiving task; aliased/escaped
+sub-parts degrade to `.shared`.
+-/
+private partial def transferUniqueShape (srcState : PState) (hs : Array Shape) : Shape → M Shape
+  | .bot => return .bot
+  | .shared => return .shared
+  | .node t kids => do
+    let r := srcState.find t
+    let tok := srcState.toks[r]!
+    if !tok.escaped && !tok.cond && countIn srcState hs r == 1 then
+      let t' ← modifyGetCur (·.fresh [])
+      let kids' ← kids.mapM (transferUniqueShape srcState hs)
+      return .node t' kids'
+    else
+      return .shared
+
 mutual
+
+/-- Check a `Task.spawnUnique`, `UniqueTask.spawn`, or `BaseIO.asTaskUnique` transfer site. -/
+partial def callUniqueTaskSpawn (x : FVarId) (f : Name) (args : Array (Arg .pure)) (live : FVarIdSet) :
+    M Shape := do
+  let arg := args[2]!
+  let cbArg := args[3]!
+  let st ← get
+  let pending? := match cbArg with
+    | .fvar cb => st.pendingTaskFns.get? cb
+    | _ => none
+  let reqTs : TShape := match pending? with
+    | some (.known _ calleeC capCount) =>
+      match calleeC.params[capCount]? with
+      | some (.node m kids) => .node (m.max .hard) kids
+      | _ => .node .hard #[]
+    | _ => .node .hard #[]
+  let hs ← holders live args
+  let srcState := (← get).cur
+  let sh := srcState.argShape arg
+  let argOk := meets srcState hs sh reqTs
+  if argOk then
+    rely sh reqTs
+    if let .fvar a := arg then
+      recordUniqueLet a
+      for site in sitesOf srcState sh reqTs [] do
+        recordUniqueLet site
+  else
+    let root := (← read).root
+    addError (callee? := f) (passed? := arg) s!"`{f}` needs `arg` unique (`@*`), but in `{root}` the value passed may have another reference"
+  let isRoundTrip := f == ``UniqueTask.spawn
+  let retSh ← match pending? with
+    | some (.helper hdecl foreign capArgs) =>
+      let capCount := capArgs.size
+      if let some body ← helperACode hdecl then
+        if !foreign then
+          modify fun s => { s with calledHelpers := s.calledHelpers.insert hdecl.name }
+        if !foreign && argOk && capCount < hdecl.params.size && !hdecl.params[capCount]!.borrow then
+          let bits := (Array.replicate hdecl.params.size false).set! capCount true
+          recordHelperParams hdecl.name bits
+        withReader (fun c => { c with foreign := c.foreign || foreign }) do
+          lambdaFrameWithUniqueArg (some hdecl.name) hdecl.params body capArgs srcState hs sh argOk isRoundTrip
+      else
+        pure .shared
+    | some (.localFun params body) =>
+      lambdaFrameWithUniqueArg none params body #[] srcState hs sh argOk isRoundTrip
+    | some (.known _ calleeC capCount) =>
+      if isRoundTrip then
+        let bound := if calleeC.trusted then
+            match calleeC.params[capCount]? with
+            | some pts => bindTVars pts sh #[]
+            | none => #[]
+          else #[]
+        instantiate calleeC.result bound (if calleeC.trusted then .bot else .shared) argOk false [x]
+      else
+        pure .shared
+    | none => pure .shared
+  escapeArgs args
+  if isRoundTrip then
+    recordUniqueLet x
+    let t ← modifyGetCur (·.fresh [x])
+    return .node t #[retSh]
+  else
+    return .shared
 
 /-- The shape of a `let`'s value, or `none` if control does not come back here. -/
 partial def evalLet (decl : LetDecl .pure) (live : FVarIdSet) (tail : Bool) : M (Option Shape) := do
@@ -648,6 +851,8 @@ partial def evalLet (decl : LetDecl .pure) (live : FVarIdSet) (tail : Bool) : M 
   | .const f _ args =>
     if f == ``dbgTraceIfShared then
       return some (← markerRule x args live)
+    if isUniqueTaskSpawn f && args.size >= 5 then
+      return some (← callUniqueTaskSpawn x f args live)
     match (← classify f) with
     | .ctor info => return some (← ctorRule x info args)
     | .plain =>
@@ -655,6 +860,13 @@ partial def evalLet (decl : LetDecl .pure) (live : FVarIdSet) (tail : Bool) : M 
       return some (← callPlain f args)
     | .known c =>
       if args.isEmpty && (← constIsScalar f) then return some .bot
+      if args.size < c.params.size && hasVar (← read).uniqueTaskFns x then
+        let otherHard := (List.range c.params.size).any fun i =>
+          i != args.size && c.params[i]!.hasHard
+        if !otherHard then
+          escapeArgs args
+          modify fun s => { s with pendingTaskFns := s.pendingTaskFns.insert x (.known f c args.size) }
+          return some .shared
       if isElementStore f then
         if let (some (Arg.fvar xs), some (Arg.fvar i)) := (args[1]?, args[2]?) then
           takeElement xs i args live
@@ -663,7 +875,12 @@ partial def evalLet (decl : LetDecl .pure) (live : FVarIdSet) (tail : Bool) : M 
         if let (some (Arg.fvar xs), some (Arg.fvar i)) := (args[1]?, args[2]?) then
           modifyCur fun s => { s with reads := s.reads.insert x (xs, i) }
       return some sh
-    | .helper hdecl foreign => callHelper x hdecl foreign args live tail
+    | .helper hdecl foreign =>
+      if args.size < hdecl.params.size && hasVar (← read).uniqueTaskFns x then
+        escapeArgs args
+        modify fun s => { s with pendingTaskFns := s.pendingTaskFns.insert x (.helper hdecl foreign args) }
+        return some .shared
+      callHelper x hdecl foreign args live tail
 
 /-- A function value: its body runs later, when nothing is known about what it is given. -/
 partial def lambdaFrame (name? : Option Name) (params : Array (Param .pure)) (body : ACode) : M Unit := do
@@ -671,14 +888,67 @@ partial def lambdaFrame (name? : Option Name) (params : Array (Param .pure)) (bo
     if (← read).lamStack.contains name then return
   let saved ← get
   modifyCur fun s => params.foldl (init := s) fun s p => { s with shapes := s.shapes.insert p.fvarId .shared }
+  let taskFns := collectUniqueTaskCallbacks (← read).batch body
   withReader (fun c => { c with
-      kind := .lambda, outerLive := {}
+      kind := .lambda, outerLive := {}, uniqueTaskFns := taskFns
       lamStack := match name? with | some n => n :: c.lamStack | none => c.lamStack }) do
     run body
   modify fun s => { saved with
     errors := s.errors, relied := s.relied, uniqueLets := s.uniqueLets,
     helperParamUnique := s.helperParamUnique, helperResultUnique := s.helperResultUnique,
     calledHelpers := s.calledHelpers, strs := s.strs, acodes := s.acodes, jpParams := s.jpParams }
+
+/--
+A `Task.spawnUnique` / `UniqueTask.spawn` / `BaseIO.asTaskUnique` callback frame: captured
+parameters stay `.shared` (since `lean_mark_mt` runs on the closure), while `params[capArgs.size]`
+receives the transferred unique shape of `arg`. Any captured argument that was itself a deferred
+unique task callback is forwarded into `pendingTaskFns` for the corresponding parameter so nested
+unique task spawns work cleanly across `lambdaLifting`. When `collectReturn` is true
+(`UniqueTask.spawn`), exits are collected and transferred back to the caller as the `UniqueTask`'s
+payload shape.
+-/
+partial def lambdaFrameWithUniqueArg (name? : Option Name) (params : Array (Param .pure)) (body : ACode)
+    (capArgs : Array (Arg .pure)) (srcState : PState) (hs : Array Shape) (srcSh : Shape) (argOk : Bool)
+    (collectReturn : Bool) : M Shape := do
+  if let some name := name? then
+    if (← read).lamStack.contains name then return .shared
+  let argIdx := capArgs.size
+  let saved ← get
+  let argSh ← if argOk then
+      transferUniqueShape srcState hs srcSh
+    else
+      let t' ← modifyGetCur (·.fresh [])
+      pure (.node t' #[])
+  let mut innerPending := saved.pendingTaskFns
+  for h : i in *...capArgs.size do
+    if let .fvar a := capArgs[i] then
+      if let some pfn := saved.pendingTaskFns.get? a then
+        if let some p := params[i]? then
+          innerPending := innerPending.insert p.fvarId pfn
+  modify fun s => { s with
+    exits := #[]
+    pendingTaskFns := innerPending
+    cur := params.size.fold (init := s.cur) fun i _ cur =>
+      let sh := if i == argIdx && !params[i]!.borrow then argSh else .shared
+      { cur with shapes := cur.shapes.insert params[i]!.fvarId sh } }
+  let taskFns := collectUniqueTaskCallbacks (← read).batch body
+  let frameKind : FrameKind := if collectReturn then .helper (name?.getD `_uniqueTask) else .lambda
+  withReader (fun c => { c with
+      kind := frameKind, outerLive := {}, uniqueTaskFns := taskFns
+      lamStack := match name? with | some n => n :: c.lamStack | none => c.lamStack }) do
+    run body
+  let exits := (← get).exits
+  modify fun s => { saved with
+    errors := s.errors, relied := s.relied, uniqueLets := s.uniqueLets,
+    helperParamUnique := s.helperParamUnique, helperResultUnique := s.helperResultUnique,
+    calledHelpers := s.calledHelpers, strs := s.strs, acodes := s.acodes, jpParams := s.jpParams }
+  if !collectReturn || exits.isEmpty then
+    return .shared
+  let r0 := exits[0]!.2
+  let exitStates := exits.map fun (s, r) => { s with shapes := s.shapes.insert r0 (s.shape r) }
+  let merged := mergeStates exitStates #[r0]
+  let mergedSh := merged.shape r0
+  transferUniqueShape merged #[mergedSh] mergedSh
 
 partial def callHelper (x : FVarId) (decl : Decl .pure) (foreign : Bool) (args : Array (Arg .pure))
     (live : FVarIdSet) (tail : Bool) : M (Option Shape) := do
@@ -754,7 +1024,8 @@ partial def callHelper (x : FVarId) (decl : Decl .pure) (foreign : Bool) (args :
       results := match result? with | some r => s.results.insert h r | none => s.results.erase h
       asked := s.asked.erase h }
     withReader (fun c => { c with
-        kind := .helper h, outerLive := outer, stack := h :: c.stack, foreign := c.foreign || foreign }) do
+        kind := .helper h, outerLive := outer, stack := h :: c.stack, foreign := c.foreign || foreign,
+        uniqueTaskFns := collectUniqueTaskCallbacks c.batch body }) do
       run body
     let st ← get
     let backs := st.backs.filterMap fun (n, s) => if n == h then some s else none
@@ -814,7 +1085,10 @@ partial def run (code : ACode) : M Unit := do
     run k
   | .fn decl captured body k =>
     modifyCur fun s => captured.foldl (init := s) fun s x => s.escape (s.shape x)
-    lambdaFrame none decl.params body
+    if hasVar (← read).uniqueTaskFns decl.fvarId && decl.params.size >= 1 then
+      modify fun s => { s with pendingTaskFns := s.pendingTaskFns.insert decl.fvarId (.localFun decl.params body) }
+    else
+      lambdaFrame none decl.params body
     bind decl.fvarId .shared
     run k
   | .jp decl live body k =>
@@ -970,7 +1244,9 @@ private def checkDecl (decl : Decl .pure) : M Unit := do
     modifyCur fun s => { s with shapes := s.shapes.insert decl.params[i].fvarId sh }
   let result := if aligned then contract?.map (·.result) else none
   let (body, _) := annotate {} code
-  withReader (fun c => { c with root := writtenName decl.name, kind := .top result }) do
+  withReader (fun c => { c with
+      root := writtenName decl.name, kind := .top result,
+      uniqueTaskFns := collectUniqueTaskCallbacks c.batch body }) do
     run body
 
 private partial def demandsIn (asking : Asking) (code : Code .pure) : CoreM Bool := do

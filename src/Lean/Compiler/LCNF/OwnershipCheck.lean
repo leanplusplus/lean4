@@ -40,6 +40,16 @@ register_builtin_option compiler.ownership.testFault : String := {
   descr := "(for tests of the ownership check) plant a fault in the code that is checked, never in the code that is compiled: `dropinc`, `dupdec`, `dropdec`, `useaftermove`, `rootinc`, `writeborrow`, `papcapture`, `retborrow`, `osetborrow`, or `branchdec`"
 }
 
+register_builtin_option compiler.ownership.checkBorrowEscape : Bool := {
+  defValue := false
+  descr := "after reference counting, warn when an explicit `@&` borrowed parameter escapes (inserts hidden `inc`/`dec`, is promoted to owned, or triggers `lean_mark_mt`)"
+}
+
+register_builtin_option compiler.ownership.borrowEscapeAsError : Bool := {
+  defValue := false
+  descr := "when true, report explicit `@&` borrow escapes as compiler errors instead of warnings (implies `compiler.ownership.checkBorrowEscape`)"
+}
+
 namespace Ownership
 
 open ImpureType
@@ -1931,7 +1941,7 @@ partial def translateToCore (d : Decl .impure)
               | _, _ => false
             else false
           let retUniq ← do
-            if arraySwapUniq then pure true
+            if arraySwapUniq || (f == `UniqueTask.take && ld.isUnique) then pure true
             else calleeResultIsUnique f sig? args.size
           let x ← mintVar ld.binderName retObj isND
           let stubName := s!"{f}@{x}"
@@ -3009,6 +3019,346 @@ where
       return c.updateAlts! alts
     | .jmp .. | .return .. | .unreach .. => return c
 
+/-! ## Explicit `@&` Borrow-Escape Diagnostic (`compiler.ownership.checkBorrowEscape`) -/
+
+private partial def isMarkedBorrowedDeep (e : Expr) : Bool :=
+  if (annotation? `borrowed e).isSome then true
+  else match annotation? `unique e <|> annotation? `uniqueIf e <|> annotation? `pub e with
+    | some inner => isMarkedBorrowedDeep inner
+    | none => false
+
+/-- Extract `(paramIdx, binderName)` of binders explicitly annotated `@&` in a declaration's type. -/
+private def collectExplicitBorrowBinders (type : Expr) (maxParams : Nat) : Array (Nat × Name) := Id.run do
+  let mut out := #[]
+  let mut cur := type
+  let mut i := 0
+  while i < maxParams do
+    match cur with
+    | .mdata _ e => cur := e
+    | .forallE binderName d b _ =>
+      if isMarkedBorrowedDeep d then
+        out := out.push (i, binderName)
+      cur := b
+      i := i + 1
+    | _ => break
+  return out
+
+private def displayDeclName (declName : Name) : Name :=
+  let base := (Compiler.isUnsafeRecName? declName).getD declName
+  match base with
+  | .str p "_redArg" => p
+  | n => n
+
+/--
+Collect the parameters of `d` that were explicitly annotated `@&` by the user and have a
+reference-counted impure type (`isPossibleRef`).
+-/
+private def collectExplicitBorrowParams (env : Environment) (d : Decl .impure) :
+    CompilerM (Array (LCNF.Param .impure × Name)) := do
+  let resolveSourceType? : Option (Expr × Bool) :=
+    if let some info := env.find? d.name then
+      some (info.type, false)
+    else if let some base := Compiler.isUnsafeRecName? d.name then
+      (env.find? base).map (·.type, false)
+    else if let .str base "_redArg" := d.name then
+      (env.find? base).map (·.type, true)
+    else
+      none
+  let some (srcType, isRedArg) := resolveSourceType? | return #[]
+  if !isRedArg then
+    let binders := collectExplicitBorrowBinders srcType d.params.size
+    let mut out := #[]
+    for (idx, bname) in binders do
+      if let some p := d.params[idx]? then
+        if p.type.isPossibleRef then
+          out := out.push (p, prettyVarName bname)
+    return out
+  else
+    let .str base "_redArg" := d.name | return #[]
+    let mut totalBinders := 0
+    let mut cur := srcType
+    while true do
+      match cur with
+      | .mdata _ e => cur := e
+      | .forallE _ _ b _ => totalBinders := totalBinders + 1; cur := b
+      | _ => break
+    let binders := collectExplicitBorrowBinders srcType totalBinders
+    if binders.isEmpty then return #[]
+    -- Try exact parameter index mapping from the mono wrapper `base`, falling back to binder names.
+    if let some monoWrapper ← getMonoDecl? base then
+      if let .code (.let { fvarId := r0, value := .const f _ redArgs, .. } (.return r1)) := monoWrapper.value then
+        if f == d.name && r0 == r1 && redArgs.size == d.params.size then
+          let mut fvarToIdx : Std.HashMap FVarId Nat := {}
+          for h : i in *...monoWrapper.params.size do
+            fvarToIdx := fvarToIdx.insert monoWrapper.params[i].fvarId i
+          let mut out := #[]
+          for h : j in *...redArgs.size do
+            if let .fvar fv := redArgs[j] then
+              if let some origIdx := fvarToIdx[fv]? then
+                if let some (_, bname) := binders.find? (·.1 == origIdx) then
+                  let p := d.params[j]!
+                  if p.type.isPossibleRef then
+                    out := out.push (p, prettyVarName bname)
+          return out
+    let mut out := #[]
+    for p in d.params do
+      if p.type.isPossibleRef then
+        if let some (_, bname) := binders.find? (fun (_, bn) => bn == p.binderName) then
+          out := out.push (p, prettyVarName bname)
+    return out
+
+/-- Whether argument `argIdx` of a call to `callee` triggers `lean_mark_mt` at runtime. -/
+private def isMtPromotingCallArg (callee : Name) (argIdx : Nat) : Bool :=
+  match callee with
+  | `Task.spawn => argIdx == 1
+  | `Task.map => argIdx == 2 || argIdx == 3
+  | `Task.bind => argIdx == 2 || argIdx == 3
+  | `Task.spawnUnique => argIdx == 3
+  | `UniqueTask.spawn => argIdx == 3
+  | `BaseIO.asTask => argIdx == 1
+  | `BaseIO.asTaskUnique => argIdx == 3
+  | `BaseIO.mapTask => argIdx == 2 || argIdx == 3
+  | `BaseIO.bindTask => argIdx == 2 || argIdx == 3
+  | `Runtime.markMultiThreaded => argIdx == 1
+  | `IO.Promise.resolve => argIdx == 1
+  | _ => false
+
+private def argContainsFVar (args : Array (LCNF.Arg .impure)) (x : FVarId) : Bool :=
+  args.any fun
+    | .fvar v => v == x
+    | .erased => false
+
+private def mtPromotingArgHit (callee : Name) (args : Array (LCNF.Arg .impure)) (x : FVarId) : Bool := Id.run do
+  for h : i in *...args.size do
+    if let .fvar v := args[i] then
+      if v == x && isMtPromotingCallArg callee i then
+        return true
+  return false
+
+/--
+Inspect the continuation immediately following `Code.inc x` (skipping consecutive `inc`s) to explain
+why `x` escaped and triggered an `inc`/`dec` (or `lean_mark_mt` promotion).
+-/
+private partial def describeBorrowIncConsumer (x : FVarId)
+    (mtConsumedClosures : Std.HashMap FVarId Name) (k : Code .impure) : String :=
+  match k with
+  | .inc _ _ _ _ next => describeBorrowIncConsumer x mtConsumedClosures next
+  | .let ld _ =>
+    match ld.value with
+    | .pap fn args =>
+      if argContainsFVar args x then
+        if let some mtFn := mtConsumedClosures[ld.fvarId]? then
+          s!"captured in closure passed to `{mtFn}` (triggers `lean_mark_mt` promotion and hidden `inc`/`dec`)"
+        else
+          s!"captured in closure `{fn}` (inserts hidden `inc`/`dec`)"
+      else
+        "inserts hidden `inc`/`dec`"
+    | .ctor info args | .reuse _ info _ args =>
+      if argContainsFVar args x then
+        s!"stored in constructor `{info.name}` (inserts hidden `inc`/`dec`)"
+      else
+        "inserts hidden `inc`/`dec`"
+    | .fap callee args =>
+      if mtPromotingArgHit callee args x then
+        s!"passed to `{callee}` (triggers `lean_mark_mt` promotion and hidden `inc`/`dec`)"
+      else if argContainsFVar args x then
+        s!"passed to owned parameter of `{callee}` (inserts hidden `inc`/`dec`)"
+      else
+        "inserts hidden `inc`/`dec`"
+    | .fvar g args =>
+      if g == x || argContainsFVar args x then
+        "passed to indirect call (inserts hidden `inc`/`dec`)"
+      else
+        "inserts hidden `inc`/`dec`"
+    | _ => "inserts hidden `inc`/`dec`"
+  | .return y =>
+    if y == x then "returned from function (inserts hidden `inc`/`dec`)"
+    else "inserts hidden `inc`/`dec`"
+  | .jmp _ args =>
+    if argContainsFVar args x then "passed to owned join-point parameter (inserts hidden `inc`/`dec`)"
+    else "inserts hidden `inc`/`dec`"
+  | _ => "inserts hidden `inc`/`dec`"
+
+/--
+Check a declaration for escapes of explicit `@&` parameters after RC insertion:
+1. `@&` parameter silently promoted to owned by `inferBorrow` (e.g. `@[export]`, `reset`/`reuse`,
+   or tail-call preservation).
+2. Hidden `inc` inserted on an explicit `@&` parameter (or a value derived from it via `oproj` /
+   borrowed array read / join point) due to closure capture, constructor storage, owned call,
+   return, or `lean_mark_mt` promotion.
+3. Direct or closure-mediated `lean_mark_mt` promotion of an explicit `@&` parameter.
+-/
+partial def checkBorrowEscapeDecl (d : Decl .impure) : CompilerM (Array String) := do
+  let .code body := d.value | return #[]
+  let env ← getEnv
+  let explicitBorrows ← collectExplicitBorrowParams env d
+  if explicitBorrows.isEmpty then return #[]
+  let declDisplay := displayDeclName d.name
+  let mut msgs : Array String := #[]
+  let mut rootNames : Std.HashMap FVarId Name := {}
+  let mut varNames : Std.HashMap FVarId Name := {}
+  let mut derivedFrom : Std.HashMap FVarId FVarId := {}
+  let mut promotedToOwned : FVarIdSet := {}
+  for (p, bname) in explicitBorrows do
+    rootNames := rootNames.insert p.fvarId bname
+    varNames := varNames.insert p.fvarId bname
+    derivedFrom := derivedFrom.insert p.fvarId p.fvarId
+    if !p.borrow then
+      promotedToOwned := promotedToOwned.insert p.fvarId
+      let msg := s!"borrow escape: in `{declDisplay}`, explicit `@&` parameter `{bname}` was promoted to owned (triggers hidden `inc`/`dec`)"
+      unless msgs.contains msg do msgs := msgs.push msg
+
+  -- Collect join-point parameters and propagate borrow derivation (`oproj`, borrowed array reads, `jmp`).
+  let rec collectJpsAndNames (c : Code .impure)
+      (jps : Std.HashMap FVarId (Array (LCNF.Param .impure)))
+      (vnames : Std.HashMap FVarId Name) :
+      Std.HashMap FVarId (Array (LCNF.Param .impure)) × Std.HashMap FVarId Name :=
+    match c with
+    | .let ld k =>
+      let vnames := vnames.insert ld.fvarId (prettyVarName ld.binderName)
+      collectJpsAndNames k jps vnames
+    | .jp jd k =>
+      let jps := jps.insert jd.fvarId jd.params
+      let vnames := jd.params.foldl (init := vnames) fun m p => m.insert p.fvarId (prettyVarName p.binderName)
+      let (jps, vnames) := collectJpsAndNames jd.value jps vnames
+      collectJpsAndNames k jps vnames
+    | .cases cs =>
+      cs.alts.foldl (init := (jps, vnames)) fun (j, v) alt => collectJpsAndNames alt.getCode j v
+    | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+    | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => collectJpsAndNames k jps vnames
+    | .jmp .. | .return .. | .unreach .. => (jps, vnames)
+  let (jpParams, allVarNames) := collectJpsAndNames body {} varNames
+
+  let rec propDerived (c : Code .impure) (m : Std.HashMap FVarId FVarId) : Std.HashMap FVarId FVarId :=
+    match c with
+    | .let ld k =>
+      let m := match ld.value with
+        | .oproj _ base =>
+          match m[base]? with
+          | some root => m.insert ld.fvarId root
+          | none => m
+        | .fap f args =>
+          if isArrayBorrowFn f then
+            match args[1]? with
+            | some (LCNF.Arg.fvar base) =>
+              match m[base]? with
+              | some root => m.insert ld.fvarId root
+              | none => m
+            | _ => m
+          else m
+        | _ => m
+      propDerived k m
+    | .jp jd k => propDerived k (propDerived jd.value m)
+    | .jmp j args =>
+      match jpParams[j]? with
+      | some ps => Id.run do
+        let mut m := m
+        for h : i in *...ps.size do
+          if let some (LCNF.Arg.fvar v) := args[i]? then
+            if let some root := m[v]? then
+              if !m.contains ps[i].fvarId then
+                m := m.insert ps[i].fvarId root
+        return m
+      | none => m
+    | .cases cs => cs.alts.foldl (init := m) fun acc alt => propDerived alt.getCode acc
+    | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+    | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => propDerived k m
+    | .return .. | .unreach .. => m
+  for _ in *...8 do
+    let next := propDerived body derivedFrom
+    if next.size == derivedFrom.size then break
+    derivedFrom := next
+
+  -- Collect closures capturing explicit `@&` borrows and calls that promote closures via `lean_mark_mt`.
+  let rec collectClosuresAndMt (c : Code .impure)
+      (cloBorrows : Std.HashMap FVarId (Array FVarId))
+      (mtClosures : Std.HashMap FVarId Name) :
+      Std.HashMap FVarId (Array FVarId) × Std.HashMap FVarId Name :=
+    match c with
+    | .let ld k =>
+      let (cloBorrows, mtClosures) := match ld.value with
+        | .pap _ args =>
+          let roots := args.foldl (init := #[]) fun acc a =>
+            match a with
+            | .fvar v =>
+              match derivedFrom[v]? with
+              | some r => if acc.contains r then acc else acc.push r
+              | none => acc
+            | .erased => acc
+          let cloBorrows := if roots.isEmpty then cloBorrows else cloBorrows.insert ld.fvarId roots
+          (cloBorrows, mtClosures)
+        | .fap callee args =>
+          let mtClosures := Id.run do
+            let mut mt := mtClosures
+            for h : i in *...args.size do
+              if let .fvar v := args[i] then
+                if isMtPromotingCallArg callee i then
+                  mt := mt.insert v callee
+            return mt
+          (cloBorrows, mtClosures)
+        | _ => (cloBorrows, mtClosures)
+      collectClosuresAndMt k cloBorrows mtClosures
+    | .jp jd k =>
+      let (cb, mt) := collectClosuresAndMt jd.value cloBorrows mtClosures
+      collectClosuresAndMt k cb mt
+    | .cases cs =>
+      cs.alts.foldl (init := (cloBorrows, mtClosures)) fun (cb, mt) alt =>
+        collectClosuresAndMt alt.getCode cb mt
+    | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+    | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => collectClosuresAndMt k cloBorrows mtClosures
+    | .jmp .. | .return .. | .unreach .. => (cloBorrows, mtClosures)
+  let (cloBorrows, mtConsumedClosures) := collectClosuresAndMt body {} {}
+
+  -- Scan `body` for `inc` on any explicit `@&` (or derived value) and direct/closure MT promotions.
+  let rec scan (c : Code .impure) (acc : Array String) : Array String :=
+    let pushMsg (acc : Array String) (msg : String) : Array String :=
+      if acc.contains msg then acc else acc.push msg
+    match c with
+    | .inc x n _ _ k =>
+      let acc :=
+        if n > 0 then
+          match derivedFrom[x]? with
+          | some root =>
+            let rootName := rootNames[root]?.getD `_
+            let reason := describeBorrowIncConsumer x mtConsumedClosures k
+            let msg :=
+              if x == root then
+                s!"borrow escape: in `{declDisplay}`, explicit `@&` parameter `{rootName}` escapes — {reason}"
+              else
+                let xName := allVarNames[x]?.getD `_
+                s!"borrow escape: in `{declDisplay}`, value `{xName}` derived from explicit `@&` parameter `{rootName}` escapes — {reason}"
+            pushMsg acc msg
+          | none => acc
+        else acc
+      scan k acc
+    | .let ld k =>
+      let acc := match ld.value with
+        | .fap callee args => Id.run do
+          let mut acc := acc
+          for h : i in *...args.size do
+            if let .fvar v := args[i] then
+              if isMtPromotingCallArg callee i then
+                if let some root := derivedFrom[v]? then
+                  if promotedToOwned.contains root then
+                    let rootName := rootNames[root]?.getD `_
+                    acc := pushMsg acc
+                      s!"borrow escape: in `{declDisplay}`, explicit `@&` parameter `{rootName}` escapes — passed to `{callee}` (triggers `lean_mark_mt` promotion)"
+                if let some roots := cloBorrows[v]? then
+                  for root in roots do
+                    if promotedToOwned.contains root then
+                      let rootName := rootNames[root]?.getD `_
+                      acc := pushMsg acc
+                        s!"borrow escape: in `{declDisplay}`, explicit `@&` parameter `{rootName}` escapes — captured in closure passed to `{callee}` (triggers `lean_mark_mt` promotion)"
+          return acc
+        | _ => acc
+      scan k acc
+    | .jp jd k => scan k (scan jd.value acc)
+    | .cases cs => cs.alts.foldl (init := acc) fun a alt => scan alt.getCode a
+    | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+    | .dec _ _ _ _ _ k | .del _ k => scan k acc
+    | .jmp .. | .return .. | .unreach .. => acc
+  return scan body msgs
+
 end Ownership
 
 /-- The CFG/NLL ownership verifier pass at the end of the impure phase. -/
@@ -3017,15 +3367,25 @@ def ownershipCheck : Pass where
   phase := .impure
   phaseOut := .impure
   run decls := do
-    unless compiler.ownership.check.get (← getOptions) do return decls
-    let kind := compiler.ownership.testFault.get (← getOptions)
+    let opts ← getOptions
+    let runOwnCheck := compiler.ownership.check.get opts
+    let runBorrowErr := compiler.ownership.borrowEscapeAsError.get opts
+    let runBorrowCheck := runBorrowErr || compiler.ownership.checkBorrowEscape.get opts
+    unless runOwnCheck || runBorrowCheck do return decls
+    let kind := compiler.ownership.testFault.get opts
     let env ← getEnv
     let mut closedStrs : Std.HashMap Name String := {}
-    for d in decls do
-      if let some s := Ownership.extractClosedStrLit? d then
-        closedStrs := closedStrs.insert d.name s
+    if runOwnCheck then
+      for d in decls do
+        if let some s := Ownership.extractClosedStrLit? d then
+          closedStrs := closedStrs.insert d.name s
     for d in decls do
       if isBoxedName d.name || Ownership.isInductiveAuxDecl env d.name then continue
+      if runBorrowCheck then
+        let borrowMsgs ← Ownership.checkBorrowEscapeDecl d
+        for m in borrowMsgs do
+          if runBorrowErr then logError m else logWarning m
+      unless runOwnCheck do continue
       if kind.isEmpty && Uniqueness.isFailedDecl env d.name then continue
       let d' ← match d.value with
         | .code body =>
