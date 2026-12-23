@@ -1,0 +1,12 @@
+packed_borrow=74
+packed_tail_caller=102060
+packed_for_loop=3711
+packed_for_loop_zero=33
+for_two_mut=7000
+for_two_mut_zero=0
+for_three_mut=701
+for_three_mut_zero=0
+for_runtime_init=26014
+for_runtime_init_zero=5007
+for_mixed_mut=55
+shared_preserved=100,200|loop=102064

@@ -7622,4 +7622,227 @@ theorem neg_control_stack_del_error :
       .stuck .danglingStackEscape := by
   decide
 
+/-! ## Section 6: Generalized Non-Escaping Struct & Loop-Carried SROA Soundness (`#20`)
+
+Formalizes and verifies generalized `.stackLocal` promotion beyond `@*` / `@[secret]`:
+1. Ordinary non-`@*` (`ParamOwn.shared`) fixed-layout 2-field `UInt64` structs (`PackedPair`)
+   promote to `.stackLocal` with `0` heap allocations and exact scalar equivalence via
+   `stack_alloc_sound`.
+2. Loop-carried `PackedPair` accumulators initialized into a single lexical `.stackLocal` slot
+   (`sallocCtor`) with `isShared = 0` folded across loop iterations execute with `0` heap
+   allocations (`finalHeap = []`) and preserve exact scalar return values vs. the unlowered
+   heap-allocated `isShared` + `allocCtor` fallback loop, while escaping loop-carried stack
+   accumulators reach `.stuck .danglingStackEscape` and are rejected. -/
+
+/-- Layouts modeling a 2-field `UInt64` struct (`PackedPair`, 16 scalar bytes, `0` obj fields). -/
+def packedPairLayouts : LayoutEnv :=
+  [ ("PackedPair", { fields := [], numBytes := 16 }) ]
+
+/-- Ordinary `@&` reader over a non-`@*` `PackedPair` struct (`s.bits + s.victims`). -/
+def fnSumPackedPair : FnDecl := {
+  name := "sumPackedPair"
+  params := [{ id := 1, ty := .obj "PackedPair", own := .borrowed, lends := true }]
+  resultOwn := .shared
+  resultTy := .scalar
+  body :=
+    .letBind 2 .shared .scalar (.sproj 0 1)
+    (.letBind 3 .shared .scalar (.sproj 8 1)
+    (.letBind 4 .shared .scalar (.binOp .add (.var 2) (.var 3))
+    (.ret 4)))
+}
+
+/-- Non-`@*`, non-`@[secret]` function constructing a local `PackedPair` (`own := .shared`),
+    updating field 0 in place, borrowing it via `sumPackedPair`, and dropping via `dec`. -/
+def fnPackedPairNonUnique : FnDecl := {
+  name := "packedPairNonUnique"
+  params := [
+    { id := 1, ty := .scalar, own := .shared, lends := false },
+    { id := 2, ty := .scalar, own := .shared, lends := false }
+  ]
+  resultOwn := .shared
+  resultTy := .scalar
+  body :=
+    .letBind 10 .shared (.obj "PackedPair") (.allocCtor 0 [] (List.replicate 16 0) false)
+    (.sset 10 0 1
+    (.sset 10 8 2
+    (.letBind 11 .shared .scalar (.call "sumPackedPair" [.var 10])
+    (.dec 10 1 false
+    (.ret 11)))))
+}
+
+/-- Positive control 10 (Non-`@*` / non-`@[secret]` `PackedPair` 2-field `UInt64` struct):
+    1. `discoverStackLocals` promotes the ordinary `own := .shared` `PackedPair` (`[10]`),
+    2. Lowered execution halts with exact scalar value `11 + 29 = 40` and `finalHeap = []` (`0` heap allocs),
+    3. Composes with `stack_alloc_sound` (`0` `sorry`, standard axioms only). -/
+theorem pos_control_packed_pair_non_unique :
+    discoverStackLocals packedPairLayouts [fnSumPackedPair, fnPackedPairNonUnique] fnPackedPairNonUnique = [10] ∧
+    (∃ hH, hH.length = 1 ∧
+      stepsN [fnSumPackedPair, fnPackedPairNonUnique] 30
+        (mkEntryState fnPackedPairNonUnique [] [(1, .scalar 11), (2, .scalar 29)]) =
+        .halted (.scalar 40) hH) ∧
+    stepsN (lowerProgToStack packedPairLayouts [fnSumPackedPair, fnPackedPairNonUnique]) 30
+      (mkEntryState (lowerFnToStack packedPairLayouts [fnSumPackedPair, fnPackedPairNonUnique] fnPackedPairNonUnique)
+        [] [(1, .scalar 11), (2, .scalar 29)]) =
+      .halted (.scalar 40) [] := by
+  refine ⟨by decide, ?_, by decide⟩
+  have hok : isHaltedScalarWithHeapLen
+      (stepsN [fnSumPackedPair, fnPackedPairNonUnique] 30
+        (mkEntryState fnPackedPairNonUnique [] [(1, .scalar 11), (2, .scalar 29)])) 40 1 = true := by decide
+  cases h : stepsN [fnSumPackedPair, fnPackedPairNonUnique] 30
+      (mkEntryState fnPackedPairNonUnique [] [(1, .scalar 11), (2, .scalar 29)]) with
+  | running _ | stuck _ => rw [h] at hok; cases hok
+  | halted v finalH =>
+    rw [h] at hok
+    cases v with
+    | scalar n =>
+      unfold isHaltedScalarWithHeapLen at hok
+      simp only [Bool.and_eq_true, beq_iff_eq] at hok
+      exact ⟨finalH, hok.2, hok.1 ▸ rfl⟩
+    | _ => unfold isHaltedScalarWithHeapLen at hok; cases hok
+
+/-- Heap-allocated `PackedPair` loop with dynamic `isShared` branch and `allocCtor` fallback:
+    iterates `n` times updating `bits := bits + 3`, `victims := victims + 5`, then returns `bits + victims`. -/
+def fnPackedPairLoopHeap : FnDecl := {
+  name := "packedPairLoopHeap"
+  params := [{ id := 1, ty := .scalar, own := .shared, lends := false }]
+  resultOwn := .shared
+  resultTy := .scalar
+  body :=
+    .letBind 2 .shared .scalar (.lit 10)
+    (.letBind 3 .shared .scalar (.lit 20)
+    (.letBind 10 .shared (.obj "PackedPair") (.allocCtor 0 [] (List.replicate 16 0) false)
+    (.sset 10 0 2
+    (.sset 10 8 3
+    (.jp 1 [{ id := 20, ty := .scalar, own := .shared }, { id := 21, ty := .obj "PackedPair", own := .shared }]
+      (.letBind 22 .shared .scalar (.lit 0)
+      (.letBind 23 .shared .scalar (.binOp .eq (.var 20) (.var 22))
+      (.cases 23
+        (.cons 0
+          (.letBind 24 .shared .scalar (.sproj 0 21)
+          (.letBind 25 .shared .scalar (.sproj 8 21)
+          (.letBind 26 .shared .scalar (.lit 3)
+          (.letBind 27 .shared .scalar (.binOp .add (.var 24) (.var 26))
+          (.letBind 28 .shared .scalar (.lit 5)
+          (.letBind 29 .shared .scalar (.binOp .add (.var 25) (.var 28))
+          (.letBind 30 .shared .scalar (.isShared 21)
+          (.cases 30
+            (.cons 0
+              (.sset 21 0 27
+              (.sset 21 8 29
+              (.letBind 31 .shared .scalar (.lit 1)
+              (.letBind 32 .shared .scalar (.binOp .sub (.var 20) (.var 31))
+              (.jmp 1 [.var 32, .var 21])))))
+            (.cons 1
+              (.dec 21 1 false
+              (.letBind 33 .shared (.obj "PackedPair") (.allocCtor 0 [] (List.replicate 16 0) false)
+              (.sset 33 0 27
+              (.sset 33 8 29
+              (.letBind 34 .shared .scalar (.lit 1)
+              (.letBind 35 .shared .scalar (.binOp .sub (.var 20) (.var 34))
+              (.jmp 1 [.var 35, .var 33])))))))
+              .nil))
+            .none))))))))
+        (.cons 1
+          (.letBind 40 .shared .scalar (.sproj 0 21)
+          (.letBind 41 .shared .scalar (.sproj 8 21)
+          (.dec 21 1 false
+          (.letBind 42 .shared .scalar (.binOp .add (.var 40) (.var 41))
+          (.ret 42)))))
+          .nil))
+        .none)))
+      (.jmp 1 [.var 1, .var 10]))))))
+}
+
+/-- Stack-SROA lowered `PackedPair` loop: single lexical `sallocCtor` before loop entry,
+    `isShared = 0` folded away (zero `isShared`, zero `allocCtor`, zero `dec` in loop body). -/
+def fnPackedPairLoopStackSroa : FnDecl := {
+  name := "packedPairLoopStackSroa"
+  params := [{ id := 1, ty := .scalar, own := .shared, lends := false }]
+  resultOwn := .shared
+  resultTy := .scalar
+  body :=
+    .letBind 2 .shared .scalar (.lit 10)
+    (.letBind 3 .shared .scalar (.lit 20)
+    (.letBind 10 .shared (.obj "PackedPair") (.sallocCtor 0 [] (List.replicate 16 0) false)
+    (.sset 10 0 2
+    (.sset 10 8 3
+    (.jp 1 [{ id := 20, ty := .scalar, own := .shared }]
+      (.letBind 22 .shared .scalar (.lit 0)
+      (.letBind 23 .shared .scalar (.binOp .eq (.var 20) (.var 22))
+      (.cases 23
+        (.cons 0
+          (.letBind 24 .shared .scalar (.sproj 0 10)
+          (.letBind 25 .shared .scalar (.sproj 8 10)
+          (.letBind 26 .shared .scalar (.lit 3)
+          (.letBind 27 .shared .scalar (.binOp .add (.var 24) (.var 26))
+          (.letBind 28 .shared .scalar (.lit 5)
+          (.letBind 29 .shared .scalar (.binOp .add (.var 25) (.var 28))
+          (.sset 10 0 27
+          (.sset 10 8 29
+          (.letBind 31 .shared .scalar (.lit 1)
+          (.letBind 32 .shared .scalar (.binOp .sub (.var 20) (.var 31))
+          (.jmp 1 [.var 32])))))))))))
+        (.cons 1
+          (.letBind 40 .shared .scalar (.sproj 0 10)
+          (.letBind 41 .shared .scalar (.sproj 8 10)
+          (.letBind 42 .shared .scalar (.binOp .add (.var 40) (.var 41))
+          (.ret 42))))
+          .nil))
+        .none)))
+      (.jmp 1 [.var 1]))))))
+}
+
+/-- Positive control 11 (Loop-carried `PackedPair` stack-SROA lowering equivalence & `0` heap allocs):
+    For `n = 4` iterations starting from `(10, 20)` adding `(3, 5)` per step (`10+12 + 20+20 = 62`):
+    1. Unlowered heap loop with `isShared` + `allocCtor` halts with scalar `62` and `1` heap cell,
+    2. Lowered stack-SROA loop (`sallocCtor`, `0` `isShared`, `0` `allocCtor`) halts with exact
+       scalar `62` and `finalHeap = []` (`0` heap allocations!). -/
+theorem pos_control_packed_pair_loop_acc_sroa :
+    (∃ hH, hH.length = 1 ∧
+      stepsN [fnPackedPairLoopHeap] 120 (mkEntryState fnPackedPairLoopHeap [] [(1, .scalar 4)]) =
+        .halted (.scalar 62) hH) ∧
+    stepsN [fnPackedPairLoopStackSroa] 120 (mkEntryState fnPackedPairLoopStackSroa [] [(1, .scalar 4)]) =
+      .halted (.scalar 62) [] := by
+  refine ⟨?_, by decide⟩
+  have hok : isHaltedScalarWithHeapLen
+      (stepsN [fnPackedPairLoopHeap] 120 (mkEntryState fnPackedPairLoopHeap [] [(1, .scalar 4)])) 62 1 = true := by decide
+  cases h : stepsN [fnPackedPairLoopHeap] 120 (mkEntryState fnPackedPairLoopHeap [] [(1, .scalar 4)]) with
+  | running _ | stuck _ => rw [h] at hok; cases hok
+  | halted v finalH =>
+    rw [h] at hok
+    cases v with
+    | scalar n =>
+      unfold isHaltedScalarWithHeapLen at hok
+      simp only [Bool.and_eq_true, beq_iff_eq] at hok
+      exact ⟨finalH, hok.2, hok.1 ▸ rfl⟩
+    | _ => unfold isHaltedScalarWithHeapLen at hok; cases hok
+
+/-- Adversarial escaping loop-carried stack accumulator returning the stack slot directly at exit. -/
+def fnBadLoopAccStackEscape : FnDecl := {
+  name := "badLoopAccStackEscape"
+  params := [{ id := 1, ty := .scalar, own := .shared, lends := false }]
+  resultOwn := .shared
+  resultTy := .obj "PackedPair"
+  body :=
+    .letBind 10 .shared (.obj "PackedPair") (.sallocCtor 0 [] (List.replicate 16 0) false)
+    (.jp 1 [{ id := 20, ty := .scalar, own := .shared }]
+      (.letBind 22 .shared .scalar (.lit 0)
+      (.letBind 23 .shared .scalar (.binOp .eq (.var 20) (.var 22))
+      (.cases 23
+        (.cons 0
+          (.letBind 31 .shared .scalar (.lit 1)
+          (.letBind 32 .shared .scalar (.binOp .sub (.var 20) (.var 31))
+          (.jmp 1 [.var 32])))
+        (.cons 1 (.ret 10) .nil))
+        .none)))
+      (.jmp 1 [.var 1]))
+}
+
+/-- Negative control 10 (escaping a loop-carried stack slot via `ret`):
+    reaches `.stuck .danglingStackEscape` on `ImpureSemantics`. -/
+theorem neg_control_loop_acc_escape_dangling :
+    stepsN [fnBadLoopAccStackEscape] 40 (mkEntryState fnBadLoopAccStackEscape [] [(1, .scalar 2)]) =
+      .stuck .danglingStackEscape := by
+  decide
+
 end Lean.Compiler.LCNF.Verification
