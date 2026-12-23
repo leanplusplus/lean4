@@ -1,8 +1,6 @@
 name: CI
 on:
   push:
-    branches:
-      - "main"
     tags:
       - "*"
   pull_request:
@@ -249,6 +247,7 @@ jobs:
 
       - name: Check self-hosted runner availability
         id: runner-fallback
+        if: github.repository == 'leanprover/lean4'
         uses: mikehardy/runner-fallback-action@dc7732f9e532c451b2527b288ba8d58fd4b0a4ca # v1.1.0
         with:
           github-token: ${{ secrets.READ_RUNNERS_TOKEN }}
@@ -283,9 +282,9 @@ jobs:
             const isPr = "${{ github.event_name }}" == "pull_request";
             const isPushToMaster = "${{ github.event_name }}" == "push" && "${{ github.ref_name }}" == "main";
             // leanplusplus/lean4 and other forks: no lake cache service and no large runners; build and release
-            // Linux x86_64, macOS x86_64 and macOS aarch64 only
+            // Linux x86_64 and macOS aarch64 only
             const fork = ${{ github.repository != 'leanprover/lean4' }};
-            const chonk = ${{ steps.runner-fallback.outputs.use-runner }};
+            const chonk = large ? ${{ steps.runner-fallback.outputs.use-runner || '"ubuntu-latest"' }} : "ubuntu-latest";
             let matrix = [
               /* TODO: to be updated to new LLVM
               {
@@ -311,9 +310,9 @@ jobs:
                 // and upload the artifact.
                 "upload": true,
                 "enabled": true,
-                "check-rebootstrap": level >= 1,
+                "check-rebootstrap": level >= 1 && !fork,
                 // Cheap enough to build and test on every run, not only releases
-                "lean-beam": true,
+                "lean-beam": !fork,
                 // Done as part of test-bench
                 //"check-stage3": level >= 2,
                 "test": true,
@@ -395,7 +394,7 @@ jobs:
                 "os": "macos-15-intel",
                 "release": true,
                 "test": false,  // Tier 2 platform
-                "enabled": level >= 2 || (fork && level >= 1),
+                "enabled": level >= 2 && !fork,
                 "shell": "bash -euxo pipefail {0}",
                 "llvm-url": "https://github.com/leanprover/lean-llvm/releases/download/23.1.3-1/lean-llvm-x86_64-apple-darwin.tar.zst",
                 "prepare-llvm": "../script/prepare-llvm-macos.sh lean-llvm*",
@@ -407,7 +406,7 @@ jobs:
                 // Kept out of the merge queue, where it would be the slowest job; breakage surfaces
                 // on master instead.
                 "enabled": isPushToMaster || level >= 2 || macos_arm || fork,
-                "test": level >= 2 || (fork && level >= 1),
+                "test": level >= 2,
                 // standard GH runner only comes with 7GB so use large runner if possible when running tests
                 "os": large && (fast || level >= 2) ? "nscloud-macos-sequoia-arm64-6x14" : (macosRunner || "macos-15"),
                 "CMAKE_OPTIONS": "-DLEAN_INSTALL_SUFFIX=-darwin_aarch64",
