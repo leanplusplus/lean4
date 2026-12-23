@@ -26,6 +26,9 @@ import Lean.Compiler.LCNF.Secret.Basic
 import Lean.Compiler.LCNF.Secret.Contract
 import Lean.Compiler.LCNF.SimpCase
 import Lean.Compiler.LCNF.PrettyPrinter
+import Lean.Compiler.LCNF.StackAlloc
+import Lean.Compiler.LCNF.Uniqueness.Check
+import Lean.Compiler.LCNF.Uniqueness.Instrument
 import Lean.Data.Json
 
 namespace Lean.Compiler.LCNF
@@ -280,6 +283,53 @@ structure Context where
   Emit a per-function x86-64 epilogue stack-frame wipe before every `return` in `@[secret]` functions.
   -/
   wipeSecretFrame : Bool := false
+  /--
+  True iff `@*`-verified exclusivity checks may be elided in `currFn` (`#18`).
+  -/
+  canElideUniqueChecks : Bool := false
+  /--
+  `fap` `LetDecl.fvarId`s proven safe to lower to unchecked `*_unique` array/bytearray helpers (`#18`).
+  -/
+  uniqueMutSites : FVarIdSet := {}
+  /--
+  `reset` tokens in `currFn` proved statically unique (`#18`).
+  -/
+  uniqueResetTokens : FVarIdSet := {}
+  /--
+  Module-local self-tail-recursive loop-carried SROA plans (`declName ↦ (structTypeName, plan)`).
+  -/
+  localLoopPlans : Std.HashMap Name (String × StackAlloc.LoopAccPlan) := {}
+  /--
+  Active SROA virtual-variable table for `currFn`:
+  maps any tracked node/leaf alias `FVarId` to `(accExpr, isPtr, shape, path)`.
+  -/
+  sroaVarLookup : Std.HashMap FVarId (String × Bool × StackAlloc.LoopAccShape × Array Nat) := {}
+  /--
+  Elided `box ty val` binders (`bx ↦ scalarVal`) whose values flow exclusively into SROA leaves.
+  -/
+  sroaElidedBoxes : Std.HashMap FVarId FVarId := {}
+  /--
+  `isShared` variables and `resetjp` `isShared` parameters statically folded to `0` (`Bool.false`).
+  -/
+  sroaKnownUnshared : FVarIdSet := {}
+  /--
+  Internal `.objCtor` `inc`/`dec` variables proven 1-to-1 balanced in `___sroa` and elided.
+  -/
+  sroaElidedIncs : FVarIdSet := {}
+  sroaElidedDecs : FVarIdSet := {}
+  /--
+  Same-module caller calls lowered to `___sroa` (`callLetId ↦ (callIdx, structTypeName, CallerSroaCall)`).
+  -/
+  sroaByCallId : Std.HashMap FVarId (Nat × String × StackAlloc.CallerSroaCall) := {}
+  /--
+  Map from `LetDecl.fvarId` to its `LetValue` in `currFn` (for `SimpleGroundExpr` initializer lookup).
+  -/
+  currLetValues : Std.HashMap FVarId (LetValue .impure) := {}
+  /--
+  When emitting a `___sroa` helper body, the omitted accumulator parameter index and whether it returns `void`.
+  -/
+  activeSroaAccIdx? : Option Nat := none
+  activeSroaReturnsAcc : Bool := false
 
 structure State where
   buf : String := ""
@@ -291,6 +341,8 @@ structure State where
   secretWipeHelperDefs : String := ""
   secretManifestSymbols : Array SecretSymbolSpec := #[]
   usedSecretFrameWipe : Bool := false
+  sroaForwardDecls : String := ""
+  sroaStructCounter : Nat := 0
 
 abbrev EmitM := ReaderT Context StateRefT State CompilerM
 
@@ -324,8 +376,264 @@ instance : EmitToString Name where
         let mangled := v.mangle (pre := "v_")
         (mangled, { s with varMangleCache := s.varMangleCache.insert v mangled })
 
+def sroaFieldExpr (accExpr : String) (isPtr : Bool) (leafIdx : Nat) : String :=
+  if isPtr then s!"{accExpr}->f{leafIdx}" else s!"{accExpr}.f{leafIdx}"
+
+def sroaScalarCtorPtrExpr (accExpr : String) (isPtr : Bool) (leafIdx : Nat) : String :=
+  s!"((lean_object*)&{sroaFieldExpr accExpr isPtr leafIdx}.m_header)"
+
+/-- Map standard `@[unique_prim]` `Array`/`ByteArray` C runtime helpers to their unchecked
+    exclusivity-elided `_unique` counterparts in `lean.h` when `decl.isUnique` holds (`#18`). -/
+def uniqueArrayExternName? : String → Option String
+  | "lean_array_uset"         => some "lean_array_uset_unique"
+  | "lean_array_fset"         => some "lean_array_fset_unique"
+  | "lean_array_set"          => some "lean_array_set_unique"
+  | "lean_array_push"         => some "lean_array_push_unique"
+  | "lean_array_pop"          => some "lean_array_pop_unique"
+  | "lean_array_uswap"        => some "lean_array_uswap_unique"
+  | "lean_array_fswap"        => some "lean_array_fswap_unique"
+  | "lean_array_swap"         => some "lean_array_swap_unique"
+  | "lean_array_mark_linear"  => some "lean_array_mark_linear_unique"
+  | "lean_byte_array_uset"    => some "lean_byte_array_uset_unique"
+  | "lean_byte_array_fset"    => some "lean_byte_array_fset_unique"
+  | "lean_byte_array_set"     => some "lean_byte_array_set_unique"
+  | "lean_byte_array_push"    => some "lean_byte_array_push_unique"
+  | "lean_sarray_mark_linear" => some "lean_sarray_mark_linear_unique"
+  | _                         => none
+
+/-- Helpers that unconditionally return a fresh `m_rc == 1` array even when given a shared input
+    (unlike bounds-checked `set!`/`swap`/`pop`, which may return a shared input unchanged on OOB/empty). -/
+def isUnconditionallyExclusiveExtern : String → Bool
+  | "lean_array_uset" | "lean_array_fset" | "lean_array_push"
+  | "lean_byte_array_uset" | "lean_byte_array_fset" | "lean_byte_array_push" => true
+  | _ => false
+
+/-- Flow-sensitive analysis on post-RC impure LCNF returning `(safeMutSites, safeResetTokens)` (`#18`).
+    A `uniqueArrayExternName?` call `f a ...` is placed in `safeMutSites` iff the mutated container `a`
+    is proven unconditionally exclusive (`m_rc == 1`) at the call site:
+    - born from an unconditional `@*` parameter (`p.isUnique && !p.borrow`), a fresh unique allocation/call
+      (guarded against `@*?` conditional contracts), or an `@*` field projected once from a live unique parent,
+    - never `inc`'d, `dec`'d, aliased, captured, stored, duplicated in `args`, or passed to a non-lending callee
+      before the mutation. -/
+partial def collectUniqueElisionSites (decl : Decl .impure) (code : Code .impure) :
+    EmitM (FVarIdSet × FVarIdSet) := do
+  let env ← getEnv
+  let contract? ← if env.contains decl.name then Uniqueness.getContract? decl.name else pure none
+  let hasCondParam := contract?.any fun c => c.params.any (·.mark == .cond)
+  let initLive := decl.params.foldl (init := ({} : FVarIdSet)) fun s p =>
+    if p.isUnique && !p.borrow then s.insert p.fvarId else s
+  let (mutSites, resetToks, _) ← go env hasCondParam code initLive {} {} {} {} {}
+  return (mutSites, resetToks)
+where
+  killVar (x : FVarId) (live : FVarIdSet) (kids : Std.HashMap FVarId (Array FVarId)) : FVarIdSet :=
+    let live := live.erase x
+    match kids[x]? with
+    | none => live
+    | some cs => cs.foldl (init := live) fun l c => killVar c l kids
+
+  killArg (a : Arg .impure) (live : FVarIdSet) (kids : Std.HashMap FVarId (Array FVarId)) : FVarIdSet :=
+    match a with
+    | .fvar x => killVar x live kids
+    | .erased => live
+
+  intersectFVarSets (a b : FVarIdSet) : FVarIdSet :=
+    a.foldl (init := ({} : FVarIdSet)) fun acc x => if b.contains x then acc.insert x else acc
+
+  mergeKids (a b : Std.HashMap FVarId (Array FVarId)) : Std.HashMap FVarId (Array FVarId) :=
+    b.fold (init := a) fun acc k cs =>
+      let prev := acc.getD k #[]
+      let merged := cs.foldl (init := prev) fun arr c => if arr.contains c then arr else arr.push c
+      acc.insert k merged
+
+  mergeProjSeen (a b : Std.HashSet (FVarId × Nat)) : Std.HashSet (FVarId × Nat) :=
+    b.fold (init := a) fun acc k => acc.insert k
+
+  firstCArgIndex? (ps : Array (Param .impure)) (args : Array (Arg .impure)) : Option Nat := Id.run do
+    let n := min ps.size args.size
+    for h : i in 0...n do
+      let p := ps[i]!
+      if !(p.type.isVoid || p.type.isErased) then
+        return some i
+    return none
+
+  go (env : Environment) (hasCondParam : Bool) (c : Code .impure)
+      (live : FVarIdSet) (kids : Std.HashMap FVarId (Array FVarId))
+      (projSeen : Std.HashSet (FVarId × Nat))
+      (mutSites resetToks : FVarIdSet)
+      (jpIn : Std.HashMap FVarId (FVarIdSet × Array Bool × Std.HashMap FVarId (Array FVarId) × Std.HashSet (FVarId × Nat))) :
+      EmitM (FVarIdSet × FVarIdSet × Std.HashMap FVarId (FVarIdSet × Array Bool × Std.HashMap FVarId (Array FVarId) × Std.HashSet (FVarId × Nat))) := do
+    match c with
+    | .let ld k =>
+      let mut live := live
+      let mut kids := kids
+      let mut projSeen := projSeen
+      let mut mutSites := mutSites
+      let mut resetToks := resetToks
+      match ld.value with
+      | .fap fn args =>
+        let externCfn? :=
+          match getExternAttrData? env fn |>.bind (getExternEntryFor · `c) with
+          | some (.standard _ cfn) => some cfn
+          | _ => none
+        match externCfn?.bind uniqueArrayExternName? with
+        | some _ =>
+          let cfn := externCfn?.getD ""
+          let sig? ← getImpureSignature? fn
+          let targetIdx? := sig?.bind fun s => firstCArgIndex? s.params args
+          let mut targetWasLive := false
+          match targetIdx? with
+          | some tIdx =>
+            if let some (.fvar target) := args[tIdx]? then
+              let dupInOtherArgs := Id.run do
+                for h : i in 0...args.size do
+                  if i != tIdx && args[i] == .fvar target then return true
+                return false
+              if live.contains target && !dupInOtherArgs then
+                targetWasLive := true
+                mutSites := mutSites.insert ld.fvarId
+              live := killVar target live kids
+          | none => pure ()
+          for h : i in 0...args.size do
+            if some i != targetIdx? then
+              if let .fvar y := args[i] then
+                unless (← Uniqueness.lendsAt {} fn i) do
+                  live := killVar y live kids
+          let resExclusive :=
+            if targetWasLive || isUnconditionallyExclusiveExtern cfn then
+              true
+            else if !hasCondParam && ld.isUnique then
+              true
+            else
+              false
+          if resExclusive then
+            live := live.insert ld.fvarId
+        | none =>
+          for h : i in 0...args.size do
+            if let .fvar y := args[i] then
+              unless (← Uniqueness.lendsAt {} fn i) do
+                live := killVar y live kids
+          if !hasCondParam && ld.isUnique && !args.isEmpty then
+            live := live.insert ld.fvarId
+      | .oproj i x =>
+        if projSeen.contains (x, i) then
+          live := killVar x live kids
+        else if !hasCondParam && ld.isUnique && live.contains x then
+          projSeen := projSeen.insert (x, i)
+          kids := kids.insert x ((kids.getD x #[]).push ld.fvarId)
+          live := live.insert ld.fvarId
+      | .reset _ x =>
+        if ld.isUnique && live.contains x then
+          resetToks := resetToks.insert ld.fvarId
+        live := live.erase x
+      | .ctor _ args =>
+        for a in args do live := killArg a live kids
+        if !hasCondParam && ld.isUnique then
+          live := live.insert ld.fvarId
+      | .reuse tok _ _ args =>
+        live := killVar tok live kids
+        for a in args do live := killArg a live kids
+        if !hasCondParam && ld.isUnique then
+          live := live.insert ld.fvarId
+      | .pap _ args =>
+        for a in args do live := killArg a live kids
+      | .fvar f args =>
+        live := killVar f live kids
+        for a in args do live := killArg a live kids
+      | .box _ y | .unbox y =>
+        live := killVar y live kids
+      | .uproj _ _ | .sproj _ _ _ | .lit _ | .erased | .isShared _ =>
+        pure ()
+      go env hasCondParam k live kids projSeen mutSites resetToks jpIn
+    | .inc x _ _ _ k =>
+      go env hasCondParam k (killVar x live kids) kids projSeen mutSites resetToks jpIn
+    | .dec x _ _ _ _ k =>
+      go env hasCondParam k (killVar x live kids) kids projSeen mutSites resetToks jpIn
+    | .del x k =>
+      go env hasCondParam k (live.erase x) kids projSeen mutSites resetToks jpIn
+    | .oset _ _ y k =>
+      go env hasCondParam k (killArg y live kids) kids projSeen mutSites resetToks jpIn
+    | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k =>
+      go env hasCondParam k live kids projSeen mutSites resetToks jpIn
+    | .cases cs =>
+      let mut m := mutSites
+      let mut r := resetToks
+      let mut j := jpIn
+      for alt in cs.alts do
+        let (m', r', j') ← go env hasCondParam alt.getCode live kids projSeen m r j
+        m := m'; r := r'; j := j'
+      return (m, r, j)
+    | .jmp jId args =>
+      let mut counts : Std.HashMap FVarId Nat := {}
+      for a in args do
+        if let .fvar x := a then
+          counts := counts.insert x (counts.getD x 0 + 1)
+      let argUniq := args.map fun
+        | .fvar x => live.contains x && counts.getD x 0 == 1
+        | .erased => false
+      -- Kill all arguments (and their projected children) from `live` so a `jp` param `p_i`
+      -- (including borrowed params from `PropagateBorrow`) cannot alias a still-live outer var.
+      let liveAfterArgs := args.foldl (init := live) fun l a => killArg a l kids
+      let jpIn' := match jpIn[jId]? with
+        | none => jpIn.insert jId (liveAfterArgs, argUniq, kids, projSeen)
+        | some (prevLive, prevArgs, prevKids, prevProjSeen) =>
+          let mergedLive := intersectFVarSets prevLive liveAfterArgs
+          let mergedArgs := prevArgs.mapIdx fun i b => b && argUniq.getD i false
+          let mergedKids := mergeKids prevKids kids
+          let mergedProj := mergeProjSeen prevProjSeen projSeen
+          jpIn.insert jId (mergedLive, mergedArgs, mergedKids, mergedProj)
+      return (mutSites, resetToks, jpIn')
+    | .jp jd k =>
+      let (mutSites, resetToks, jpIn) ← go env hasCondParam k live kids projSeen mutSites resetToks jpIn
+      let incoming? := jpIn[jd.fvarId]?
+      let jpIn := jpIn.erase jd.fvarId
+      if StackAlloc.codeJumpsTo jd.fvarId jd.value then
+        -- Fail-closed for looping join points: start with empty outer `live` inside the loop body.
+        go env hasCondParam jd.value {} {} {} mutSites resetToks jpIn
+      else
+        match incoming? with
+        | none => return (mutSites, resetToks, jpIn)
+        | some (inLive, inArgs, inKids, inProjSeen) =>
+          let mut jpLive := inLive
+          for h : i in 0...jd.params.size do
+            let p := jd.params[i]
+            if !p.borrow && p.isUnique && inArgs.getD i false then
+              jpLive := jpLive.insert p.fvarId
+          go env hasCondParam jd.value jpLive inKids inProjSeen mutSites resetToks jpIn
+    | .return _ | .unreach _ =>
+      return (mutSites, resetToks, jpIn)
+
+partial def collectLetValuesMap (code : Code .impure) : Std.HashMap FVarId (LetValue .impure) :=
+  go code {}
+where
+  go (c : Code .impure) (acc : Std.HashMap FVarId (LetValue .impure)) :
+      Std.HashMap FVarId (LetValue .impure) :=
+    match c with
+    | .let ld k => go k (acc.insert ld.fvarId ld.value)
+    | .jp jd k => go k (go jd.value acc)
+    | .cases cs => cs.alts.foldl (init := acc) fun a alt => go alt.getCode a
+    | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. | .setTag (k := k) ..
+    | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. => go k acc
+    | .return .. | .jmp .. | .unreach .. => acc
+
+partial def collectBinderNamesMap (code : Code .impure) : Std.HashMap FVarId Name :=
+  go code {}
+where
+  go (c : Code .impure) (acc : Std.HashMap FVarId Name) : Std.HashMap FVarId Name :=
+    match c with
+    | .let ld k => go k (acc.insert ld.fvarId ld.binderName)
+    | .jp jd k => go k (go jd.value acc)
+    | .cases cs => cs.alts.foldl (init := acc) fun a alt => go alt.getCode a
+    | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. | .setTag (k := k) ..
+    | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. => go k acc
+    | .return .. | .jmp .. | .unreach .. => acc
+
 instance : EmitToString FVarId where
-  toEmitString fvarId := do EmitToString.toEmitString (← getBinderName fvarId)
+  toEmitString fvarId := do
+    if let some (accExpr, isPtr, shape, path) := (← read).sroaVarLookup[fvarId]? then
+      if shape.subShape? path matches some (.scalarCtor _) then
+        if let some leafIdx := shape.leafIndex? path then
+          return sroaScalarCtorPtrExpr accExpr isPtr leafIdx
+    EmitToString.toEmitString (← getBinderName fvarId)
 
 def stackStorageName (binderName : Name) : EmitM String := do
   return "_s_" ++ (← EmitToString.toEmitString binderName)
@@ -1025,28 +1333,265 @@ def declareVars (code : Code .impure) : EmitM Bool :=
   go code false
 where
   go (code : Code .impure) (didChange : Bool) : EmitM Bool := do
+    let ctx ← read
     match code with
     | .let decl k =>
       if ← isTailCall code then
         return didChange
+      else if ctx.sroaKnownUnshared.contains decl.fvarId || ctx.sroaElidedBoxes.contains decl.fvarId then
+        go k didChange
+      else if let some (_, _, sc) := ctx.sroaByCallId[decl.fvarId]? then
+        if sc.plan.returnsAcc then
+          go k didChange
+        else
+          declareVar decl.binderName decl.type
+          go k true
+      else if let some (_, _, shape, path) := ctx.sroaVarLookup[decl.fvarId]? then
+        match shape.subShape? path with
+        | some (.objCtor ..) | some (.scalarCtor _) => go k didChange
+        | some (.boxedScalar ty) =>
+          declareVar decl.binderName ty
+          go k true
+        | some .obj | none =>
+          declareVar decl.binderName decl.type
+          go k true
       else
         declareVar decl.binderName decl.type
         go k true
     | .jp decl k =>
-      declareParams decl.params
-      go k (didChange || !decl.params.isEmpty)
+      let mut anyDecl := false
+      for p in decl.params do
+        if ctx.sroaKnownUnshared.contains p.fvarId then
+          continue
+        else if let some (_, _, shape, path) := ctx.sroaVarLookup[p.fvarId]? then
+          match shape.subShape? path with
+          | some (.objCtor ..) | some (.scalarCtor _) => continue
+          | some (.boxedScalar ty) =>
+            declareVar p.binderName ty
+            anyDecl := true
+          | some .obj | none =>
+            declareVar p.binderName p.type
+            anyDecl := true
+        else
+          declareVar p.binderName p.type
+          anyDecl := true
+      go k (didChange || anyDecl)
     | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
     | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. => go k didChange
     | .cases .. | .return .. | .jmp .. | .unreach .. => return didChange
 
-
   declareVar (binderName : Name) (type : Expr) : EmitM Unit := do
     emit type.toCType; emit " "; emit binderName; emit "; "
 
-  declareParams (ps : Array (Param .impure)) : EmitM Unit := do
-    ps.forM fun p => declareVar p.binderName p.type
+def renderSroaStructFields (leaves : Array StackAlloc.LoopAccLeaf) : String := Id.run do
+  let mut out := ""
+  for h : i in 0...leaves.size do
+    match leaves[i] with
+    | .scalar ty => out := out ++ s!"{ty.toCType} f{i}; "
+    | .sctor info =>
+      let numPtrWords := info.size + info.usize
+      out := out ++ s!"LEAN_STACK_CTOR(f{i}, {numPtrWords}, {info.ssize}); "
+    | .obj => out := out ++ s!"lean_object* f{i}; "
+  return out
+
+def decodeUInt64LE (bs : Array UInt8) (off : Nat) : UInt64 := Id.run do
+  let mut r : UInt64 := 0
+  for i in 0...8 do
+    let b := (bs.getD (off + i) 0).toUInt64
+    r := r ||| (b <<< (i * 8).toUInt64)
+  return r
+
+def decodeUInt32LE (bs : Array UInt8) (off : Nat) : UInt32 := Id.run do
+  let mut r : UInt32 := 0
+  for i in 0...4 do
+    let b := (bs.getD (off + i) 0).toUInt32
+    r := r ||| (b <<< (i * 8).toUInt32)
+  return r
+
+/-- Attempt to emit compile-time SROA initialization of `accExpr` directly from a `SimpleGroundExpr`,
+    returning `true` on success (zero heap allocs, zero RC ops). -/
+partial def tryEmitInitSroaFromGround (shape : StackAlloc.LoopAccShape) (accExpr : String)
+    (isPtr : Bool) (ground : SimpleGroundExpr) : EmitM Bool := do
+  let env ← getEnv
+  let (ok, stmts) ← go env shape #[] ground #[]
+  if !ok then return false
+  for stmt in stmts do
+    emitLn stmt
+  return true
+where
+  resolveArg (env : Environment) (a : SimpleGroundArg) : Option (Nat ⊕ (Name × SimpleGroundExpr)) :=
+    match a with
+    | .tagged v => some (.inl v)
+    | .reference n =>
+      match getSimpleGroundExprWithResolvedRefs env n with
+      | some g => some (.inr (n, g))
+      | none => none
+    | .rawReference _ => none
+
+  goArg (env : Environment) (sub : StackAlloc.LoopAccShape) (path : Array Nat)
+      (a : SimpleGroundArg) (acc : Array String) : EmitM (Bool × Array String) := do
+    match sub with
+    | .obj =>
+      let some k := shape.leafIndex? path | return (false, acc)
+      let fld := sroaFieldExpr accExpr isPtr k
+      match a with
+      | .tagged val =>
+        return (true, acc.push s!"{fld} = ((lean_object*)(((size_t)({val}) << 1) | 1));")
+      | .reference refName =>
+        let cname ← toCName refName
+        return (true, acc.push s!"{fld} = ((lean_object*)({cname}));")
+      | .rawReference _ => return (false, acc)
+    | .boxedScalar ty =>
+      let some k := shape.leafIndex? path | return (false, acc)
+      let fld := sroaFieldExpr accExpr isPtr k
+      match resolveArg env a with
+      | some (.inl val) =>
+        if ty == uint64 then return (true, acc.push s!"{fld} = {val}ULL;")
+        else if ty == usize then return (true, acc.push s!"{fld} = ((size_t){val}ULL);")
+        else if ty == uint32 then return (true, acc.push s!"{fld} = {val}U;")
+        else if ty == uint16 || ty == uint8 then return (true, acc.push s!"{fld} = {val};")
+        else return (false, acc)
+      | some (.inr (_, .ctor 0 #[] #[] bytes)) =>
+        if ty == uint64 && bytes.size >= 8 then
+          let v := decodeUInt64LE bytes 0
+          return (true, acc.push s!"{fld} = {v}ULL;")
+        else if ty == usize && bytes.size >= 8 then
+          let v := decodeUInt64LE bytes 0
+          return (true, acc.push s!"{fld} = ((size_t){v}ULL);")
+        else if ty == uint32 && bytes.size >= 4 then
+          let v := decodeUInt32LE bytes 0
+          return (true, acc.push s!"{fld} = {v}U;")
+        else if ty == float && bytes.size >= 8 then
+          let v := decodeUInt64LE bytes 0
+          return (true, acc.push s!"\{ uint64_t _sb = {v}ULL; memcpy(&{fld}, &_sb, 8); }")
+        else if ty == float32 && bytes.size >= 4 then
+          let v := decodeUInt32LE bytes 0
+          return (true, acc.push s!"\{ uint32_t _sb = {v}U; memcpy(&{fld}, &_sb, 4); }")
+        else return (false, acc)
+      | _ => return (false, acc)
+    | .scalarCtor _ | .objCtor .. =>
+      match resolveArg env a with
+      | some (.inr (_, g)) => go env sub path g acc
+      | _ => return (false, acc)
+
+  go (env : Environment) (sub : StackAlloc.LoopAccShape) (path : Array Nat)
+      (g : SimpleGroundExpr) (acc : Array String) : EmitM (Bool × Array String) := do
+    match sub, g with
+    | .objCtor info fields, .ctor ci objArgs usizeArgs scalarArgs =>
+      if ci != info.cidx || objArgs.size != fields.size || !usizeArgs.isEmpty || !scalarArgs.isEmpty then
+        return (false, acc)
+      let mut stmts := acc
+      for h : i in 0...fields.size do
+        let (ok, next) ← goArg env fields[i] (path.push i) objArgs[i]! stmts
+        if !ok then return (false, next)
+        stmts := next
+      return (true, stmts)
+    | .scalarCtor info, .ctor ci objArgs usizeArgs scalarArgs =>
+      if ci != info.cidx || !objArgs.isEmpty || usizeArgs.size != info.usize then
+        return (false, acc)
+      let some k := shape.leafIndex? path | return (false, acc)
+      let fld := sroaFieldExpr accExpr isPtr k
+      let numPtrWords := info.size + info.usize
+      let mut stmts := acc
+      if info.ssize % 8 != 0 then
+        stmts := stmts.push s!"{fld}.m_data[LEAN_STACK_CTOR_WORDS({numPtrWords}, {info.ssize}) - 1] = 0;"
+      stmts := stmts.push s!"lean_init_stack_ctor(&{fld}.m_header, sizeof({fld}), {info.cidx}, 0);"
+      for h : i in 0...usizeArgs.size do
+        stmts := stmts.push s!"{fld}.m_data[{i}] = (lean_stack_word_t){usizeArgs[i]}ULL;"
+      let chunks := scalarArgs.size / 8
+      for i in 0...chunks do
+        let w := decodeUInt64LE scalarArgs (i * 8)
+        stmts := stmts.push s!"{fld}.m_data[{usizeArgs.size + i}] = (lean_stack_word_t){w}ULL;"
+      return (true, stmts)
+    | _, .reference refName =>
+      match getSimpleGroundExprWithResolvedRefs env refName with
+      | some g' => go env sub path g' acc
+      | none => return (false, acc)
+    | _, _ => return (false, acc)
+
+/-- Emit runtime `unpack_consume` transferring ownership from `objExpr` into SROA struct `accExpr`
+    (preserving `m_rc == 1` on any exclusive `.obj` leaves inside exclusive `.objCtor` nodes). -/
+partial def emitUnpackConsume (shape : StackAlloc.LoopAccShape) (accExpr : String) (isPtr : Bool)
+    (objExpr : String) : EmitM Unit := do
+  go shape #[] objExpr 0
+where
+  go (sub : StackAlloc.LoopAccShape) (path : Array Nat) (srcExpr : String) (depth : Nat) : EmitM Unit := do
+    match sub with
+    | .scalarCtor info =>
+      let some k := shape.leafIndex? path | unreachable!
+      let fld := sroaFieldExpr accExpr isPtr k
+      let numPtrWords := info.size + info.usize
+      let payloadSz := ctorScalarSizeExpression info.usize info.ssize
+      if info.ssize % 8 != 0 then
+        emitLn s!"{fld}.m_data[LEAN_STACK_CTOR_WORDS({numPtrWords}, {info.ssize}) - 1] = 0;"
+      emitLn s!"lean_init_stack_ctor(&{fld}.m_header, sizeof({fld}), {info.cidx}, 0);"
+      emitLn s!"lean_copy_bytes(&{fld}.m_data[0], (const uint8_t*)({srcExpr}) + sizeof(lean_ctor_object), {payloadSz});"
+      emitLn s!"lean_dec_ref({srcExpr});"
+    | .boxedScalar ty =>
+      let some k := shape.leafIndex? path | unreachable!
+      let fld := sroaFieldExpr accExpr isPtr k
+      emitLn s!"{fld} = {ty.unboxOpName}({srcExpr});"
+      emitLn s!"lean_dec({srcExpr});"
+    | .obj =>
+      let some k := shape.leafIndex? path | unreachable!
+      let fld := sroaFieldExpr accExpr isPtr k
+      emitLn s!"{fld} = {srcExpr};"
+    | .objCtor _ fields =>
+      withEmitBlock do
+        let mut childVars : Array String := Array.emptyWithCapacity fields.size
+        for i in 0...fields.size do
+          let cv := s!"_uc_{depth}_{i}"
+          childVars := childVars.push cv
+          emitLn s!"lean_object* {cv} = lean_ctor_get({srcExpr}, {i});"
+        emitLn s!"if (lean_is_exclusive({srcExpr}))"
+        withEmitBlock do
+          emitLn s!"lean_del_object({srcExpr});"
+        emitLn "else"
+        withEmitBlock do
+          for cv in childVars do
+            emitLn s!"lean_inc({cv});"
+          emitLn s!"lean_dec_ref({srcExpr});"
+        for h : i in 0...fields.size do
+          go fields[i] (path.push i) childVars[i]! (depth + 1)
+
+/-- Emit runtime `pack_alloc` materializing a heap `lean_object*` from SROA struct `accExpr`
+    into `dstVar` (used only once at exported wrapper exit). -/
+partial def emitPackAlloc (shape : StackAlloc.LoopAccShape) (accExpr : String) (isPtr : Bool)
+    (dstVar : String) : EmitM Unit := do
+  go shape #[] dstVar 0
+where
+  go (sub : StackAlloc.LoopAccShape) (path : Array Nat) (target : String) (depth : Nat) : EmitM Unit := do
+    match sub with
+    | .scalarCtor info =>
+      let some k := shape.leafIndex? path | unreachable!
+      let fld := sroaFieldExpr accExpr isPtr k
+      let payloadSz := ctorScalarSizeExpression info.usize info.ssize
+      emitLn s!"{target} = lean_alloc_ctor({info.cidx}, 0, {payloadSz});"
+      emitLn s!"lean_copy_bytes((uint8_t*)({target}) + sizeof(lean_ctor_object), &{fld}.m_data[0], {payloadSz});"
+    | .boxedScalar ty =>
+      let some k := shape.leafIndex? path | unreachable!
+      let fld := sroaFieldExpr accExpr isPtr k
+      emitLn s!"{target} = {ty.boxOpName}({fld});"
+    | .obj =>
+      let some k := shape.leafIndex? path | unreachable!
+      let fld := sroaFieldExpr accExpr isPtr k
+      emitLn s!"{target} = {fld};"
+    | .objCtor info fields =>
+      withEmitBlock do
+        let mut childVars : Array String := Array.emptyWithCapacity fields.size
+        for h : i in 0...fields.size do
+          let cv := s!"_pk_{depth}_{i}"
+          childVars := childVars.push cv
+          emitLn s!"lean_object* {cv};"
+          go fields[i] (path.push i) cv (depth + 1)
+        emitLn s!"{target} = lean_alloc_ctor({info.cidx}, {fields.size}, 0);"
+        for h : i in 0...childVars.size do
+          emitLn s!"lean_ctor_set({target}, {i}, {childVars[i]});"
 
 def emitLetDecl (decl : LetDecl .impure) : EmitM Unit := do
+  let ctx ← read
+  if ctx.sroaKnownUnshared.contains decl.fvarId || ctx.sroaElidedBoxes.contains decl.fvarId then
+    return ()
   match decl.value with
   | .ctor info args => emitCtor info args
   | .reset n fvarId => emitReset n fvarId
@@ -1072,9 +1617,41 @@ where
       emitCApp3 "lean_ctor_set" targetId i arg; emitLn ";"
 
   emitCtor (info : CtorInfo) (args : Array (Arg .impure)) : EmitM Unit := do
+    let ctx ← read
+    if let some (accExpr, isPtr, shape, path) := ctx.sroaVarLookup[decl.fvarId]? then
+      match shape.subShape? path with
+      | some (.scalarCtor ci) =>
+        let some k := shape.leafIndex? path | unreachable!
+        let fld := sroaFieldExpr accExpr isPtr k
+        let numPtrWords := ci.size + ci.usize
+        if ci.ssize % 8 != 0 then
+          emitLn s!"{fld}.m_data[LEAN_STACK_CTOR_WORDS({numPtrWords}, {ci.ssize}) - 1] = 0;"
+        emitLn s!"lean_init_stack_ctor(&{fld}.m_header, sizeof({fld}), {ci.cidx}, 0);"
+        return ()
+      | some (.objCtor _ fields) =>
+        for h : i in 0...args.size do
+          let childPath := path.push i
+          match fields[i]! with
+          | .boxedScalar _ =>
+            let some k := shape.leafIndex? childPath | unreachable!
+            let fld := sroaFieldExpr accExpr isPtr k
+            match args[i] with
+            | .fvar yv =>
+              if let some val := ctx.sroaElidedBoxes[yv]? then
+                emit fld; emit " = "; emit val; emitLn ";"
+              else
+                emit fld; emit " = "; emit yv; emitLn ";"
+            | .erased => unreachable!
+          | .obj =>
+            let some k := shape.leafIndex? childPath | unreachable!
+            let fld := sroaFieldExpr accExpr isPtr k
+            emit fld; emit " = "; emit args[i]; emitLn ";"
+          | .scalarCtor _ | .objCtor .. => pure ()
+        return ()
+      | _ => pure ()
     if info.size == 0 && info.usize == 0 && info.ssize == 0 then do
       withEmitAssignment do emitCApp1 "lean_box" info.cidx
-    else if let some sl := (← read).stackLocals[decl.fvarId]? then do
+    else if let some sl := ctx.stackLocals[decl.fvarId]? then do
       let sname ← stackStorageName sl.binderName
       let numPtrWords := info.size + info.usize
       if info.ssize % 8 != 0 then
@@ -1087,29 +1664,50 @@ where
       emitCtorSetArgs decl.fvarId args
 
   emitReset (n : Nat) (fvarId : FVarId) : EmitM Unit := do
-    emit "if("; emitCApp1 "lean_is_exclusive" fvarId; emit ")"
-    withEmitBlock do
+    if (← read).canElideUniqueChecks && (← read).uniqueResetTokens.contains decl.fvarId then
       for i in 0...n do
         emitCApp2 "lean_ctor_release" fvarId i; emitLn ";"
       withEmitAssignment do emit fvarId
-    emit "else"
-    withEmitBlock do
-      emitCApp1 "lean_dec_ref" fvarId; emitLn ";"
-      withEmitAssignment do emit "lean_box(0)"
+    else
+      emit "if("; emitCApp1 "lean_is_exclusive" fvarId; emit ")"
+      withEmitBlock do
+        for i in 0...n do
+          emitCApp2 "lean_ctor_release" fvarId i; emitLn ";"
+        withEmitAssignment do emit fvarId
+      emit "else"
+      withEmitBlock do
+        emitCApp1 "lean_dec_ref" fvarId; emitLn ";"
+        withEmitAssignment do emit "lean_box(0)"
 
   emitReuse (fvarId : FVarId) (info : CtorInfo) (update : Bool) (args : Array (Arg .impure)) :
       EmitM Unit := do
-    emit "if("; emitCApp1 "lean_is_scalar" fvarId; emit ")"
-    withEmitBlock do
-      withEmitAssignment do emitAllocCtor info
-    emit "else"
-    withEmitBlock do
+    if (← read).canElideUniqueChecks && (← read).uniqueResetTokens.contains fvarId then
       withEmitAssignment do emit fvarId
       if update then
         emitCApp2 "lean_ctor_set_tag" decl.fvarId info.cidx; emitLn ";"
-    emitCtorSetArgs decl.fvarId args
+      emitCtorSetArgs decl.fvarId args
+    else
+      emit "if("; emitCApp1 "lean_is_scalar" fvarId; emit ")"
+      withEmitBlock do
+        withEmitAssignment do emitAllocCtor info
+      emit "else"
+      withEmitBlock do
+        withEmitAssignment do emit fvarId
+        if update then
+          emitCApp2 "lean_ctor_set_tag" decl.fvarId info.cidx; emitLn ";"
+      emitCtorSetArgs decl.fvarId args
 
   emitOproj (i : Nat) (fvarId : FVarId) : EmitM Unit := do
+    if let some (accExpr, isPtr, shape, path) := (← read).sroaVarLookup[fvarId]? then
+      if shape.subShape? path matches some (.objCtor _ _) then
+        let childPath := path.push i
+        match shape.subShape? childPath with
+        | some (.boxedScalar _) | some .obj =>
+          let some k := shape.leafIndex? childPath | unreachable!
+          withEmitAssignment do emit (sroaFieldExpr accExpr isPtr k)
+        | some (.objCtor ..) | some (.scalarCtor _) => return ()
+        | none => unreachable!
+        return ()
     withEmitAssignment do
       emitCApp2 "lean_ctor_get" fvarId i
 
@@ -1135,16 +1733,54 @@ where
       emitCName f
 
   emitFap (fn : Name) (args : Array (Arg .impure)) : EmitM Unit := do
+    let ctx ← read
+    if let some (callIdx, _, sc) := ctx.sroaByCallId[decl.fvarId]? then
+      let accVar := s!"_sroa_c_{callIdx}"
+      if sc.elidedInitNodes.isEmpty then
+        let mut initFromGround := false
+        if let .fvar iv := sc.initArg then
+          if let some (.fap constFn #[]) := ctx.currLetValues[iv]? then
+            if let some ground := getSimpleGroundExprWithResolvedRefs (← getEnv) constFn then
+              initFromGround ← tryEmitInitSroaFromGround sc.plan.shape accVar false ground
+        unless initFromGround do
+          emitUnpackConsume sc.plan.shape accVar false (← sc.initArg.toCString)
+      let some sig ← getImpureSignature? fn | unreachable!
+      let ps := sig.params
+      let sroaFnName := (← toCName fn) ++ "___sroa"
+      let mut callArgs : Array String := #[]
+      for h : i in 0...args.size do
+        if i != sc.plan.accIdx && !(ps[i]?.map (·.type.isVoid) |>.getD false) then
+          callArgs := callArgs.push (← args[i].toCString)
+      callArgs := callArgs.push s!"&{accVar}"
+      if sc.plan.returnsAcc then
+        emit sroaFnName; emit "("
+        for h : i in 0...callArgs.size do
+          if i > 0 then emit ", "
+          emit callArgs[i]
+        emitLn ");"
+      else
+        withEmitAssignment do
+          emit sroaFnName; emit "("
+          for h : i in 0...callArgs.size do
+            if i > 0 then emit ", "
+            emit callArgs[i]
+          emit ")"
+      return ()
     let some sig ← getImpureSignature? fn | unreachable!
     let ps := sig.params
     withEmitAssignment do
       match getExternAttrData? (← getEnv) fn |>.bind (getExternEntryFor · `c) with
-      | some (.standard _ fn) =>
+      | some (.standard _ cfn) =>
+        let cfn :=
+          if ctx.canElideUniqueChecks && ctx.uniqueMutSites.contains decl.fvarId then
+            (uniqueArrayExternName? cfn).getD cfn
+          else
+            cfn
         let (_, args) :=
           ps.zip args
             |>.filter (fun (p, _) => !(p.type.isVoid || p.type.isErased))
             |>.unzip
-        emit fn; emit "("
+        emit cfn; emit "("
         for h : i in 0...args.size do
           if i > 0 then emit ", "
           emit args[i]
@@ -1186,6 +1822,10 @@ where
       emitCApp1 ty.boxOpName fvarId
 
   emitUnbox (fvarId : FVarId) : EmitM Unit := do
+    if let some (_, _, shape, path) := (← read).sroaVarLookup[fvarId]? then
+      if shape.subShape? path matches some (.boxedScalar _) then
+        withEmitAssignment do emit fvarId
+        return ()
     withEmitAssignment do
       emitCApp1 decl.type.unboxOpName fvarId
 
@@ -1227,7 +1867,14 @@ def emitTailCall (decl : LetDecl .impure) : EmitM Unit := do
   let .fap _ args := decl.value | unreachable!
   let ps ← getCurrParams
   assert! ps.size == args.size
-  let (ps, args) := ps.zip args |>.filter (fun (p, _) => !p.type.isVoid) |>.unzip
+  let skipIdx? := (← read).activeSroaAccIdx?
+  let mut filtPs : Array (Param .impure) := #[]
+  let mut filtArgs : Array (Arg .impure) := #[]
+  for h : i in 0...ps.size do
+    if skipIdx? != some i && !ps[i].type.isVoid then
+      filtPs := filtPs.push ps[i]
+      filtArgs := filtArgs.push args[i]!
+  let (ps, args) := (filtPs, filtArgs)
   if overwriteParam ps args then
     withEmitBlock do
       for h : i in 0...ps.size do
@@ -1412,7 +2059,23 @@ partial def emitBasicBlock (code : Code .impure) : EmitM Unit := do
   | .unreach .. => emitUnreach
 where
   emitInc (fvarId : FVarId) (n : Nat) (check : Bool) : EmitM Unit := do
-    if (← read).stackLocals.contains fvarId then
+    let ctx ← read
+    if ctx.sroaElidedIncs.contains fvarId then
+      return ()
+    if let some (accExpr, isPtr, shape, path) := ctx.sroaVarLookup[fvarId]? then
+      match shape.subShape? path with
+      | some (.boxedScalar _) | some (.scalarCtor _) => return ()
+      | some (.objCtor ..) =>
+        for leafIdx in shape.objLeafIndicesAt path do
+          let fld := sroaFieldExpr accExpr isPtr leafIdx
+          if n == 1 then
+            emitCApp1 "lean_inc" fld
+          else
+            emitCApp2 "lean_inc_n" fld n
+          emitLn ";"
+        return ()
+      | some .obj | none => pure ()
+    if ctx.stackLocals.contains fvarId then
       return ()
     if n == 1 then
       let incFn := if check then "lean_inc" else "lean_inc_ref"
@@ -1464,6 +2127,17 @@ where
     -- Anything else is unsupported at the moment
     assert! n == 1
     let ctx ← read
+    if ctx.sroaElidedDecs.contains fvarId then
+      return ()
+    if let some (accExpr, isPtr, shape, path) := ctx.sroaVarLookup[fvarId]? then
+      match shape.subShape? path with
+      | some (.boxedScalar _) | some (.scalarCtor _) => return ()
+      | some (.objCtor ..) =>
+        for leafIdx in shape.objLeafIndicesAt path do
+          let fld := sroaFieldExpr accExpr isPtr leafIdx
+          emitCApp1 "lean_dec" fld; emitLn ";"
+        return ()
+      | some .obj | none => pure ()
     if let some sl := ctx.stackLocals[fvarId]? then
       let env ← getEnv
       let handled ← match ctx.stackHooks.onStackDrop? with
@@ -1519,6 +2193,28 @@ where
     emitLn ";"
 
   emitOset (fvarId : FVarId) (i : Nat) (y : Arg .impure) : EmitM Unit := do
+    let ctx ← read
+    if let some (accExpr, isPtr, shape, path) := ctx.sroaVarLookup[fvarId]? then
+      if shape.subShape? path matches some (.objCtor _ _) then
+        let childPath := path.push i
+        match shape.subShape? childPath with
+        | some (.boxedScalar _) =>
+          let some k := shape.leafIndex? childPath | unreachable!
+          let fld := sroaFieldExpr accExpr isPtr k
+          match y with
+          | .fvar yv =>
+            if let some val := ctx.sroaElidedBoxes[yv]? then
+              emit fld; emit " = "; emit val; emitLn ";"
+            else
+              emit fld; emit " = "; emit yv; emitLn ";"
+          | .erased => unreachable!
+        | some .obj =>
+          let some k := shape.leafIndex? childPath | unreachable!
+          let fld := sroaFieldExpr accExpr isPtr k
+          emit fld; emit " = "; emit y; emitLn ";"
+        | some (.objCtor ..) | some (.scalarCtor _) => return ()
+        | none => unreachable!
+        return ()
     emitCApp3 "lean_ctor_set" fvarId i y
     emitLn ";"
 
@@ -1546,6 +2242,10 @@ where
       emit fvarId
 
   emitCases (cs : Cases .impure) : EmitM Unit := do
+    if (← read).sroaKnownUnshared.contains cs.discr then
+      if let some (falseBr, _) := StackAlloc.splitBoolCases cs then
+        emitCode falseBr
+        return ()
     match ← isIf cs with
     | some (tag, t, e) =>
       emit "if ("; emitTag cs.discr; emit " == "; emit tag; emitLn ")";
@@ -1590,15 +2290,27 @@ where
         emitLn "LEAN_SECRET_WIPE_FRAME_VOID();"
       else if ty != ImpureType.float && ty != ImpureType.float32 then
         emit "LEAN_SECRET_WIPE_FRAME("; emit fvarId; emitLn ");"
-    emit "return "; emit fvarId; emitLn ";"
+    if ctx.activeSroaReturnsAcc then
+      emitLn "return;"
+    else
+      emit "return "; emit fvarId; emitLn ";"
 
   emitJmp (fvarId : FVarId) (args : Array (Arg .impure)) : EmitM Unit := do
     let some jpDecl ← findFunDecl? (pu := .impure) fvarId | unreachable!
     let ps := jpDecl.params
     if args.size != ps.size then
       throwError "invalid jump"
+    let ctx ← read
     for arg in args, p in ps do
-      emit p.binderName; emit " = "; emit arg; emitLn ";"
+      if ctx.sroaKnownUnshared.contains p.fvarId then
+        continue
+      else if let some (_, _, shape, path) := ctx.sroaVarLookup[p.fvarId]? then
+        match shape.subShape? path with
+        | some (.objCtor ..) | some (.scalarCtor _) => continue
+        | _ =>
+          emit p.binderName; emit " = "; emit arg; emitLn ";"
+      else
+        emit p.binderName; emit " = "; emit arg; emitLn ";"
     emit "goto "; emit fvarId; emitLn ";"
 
   emitUnreach : EmitM Unit := do
@@ -1990,19 +2702,211 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
           let p := psNoVoid[i]
           emit p.type.toCType; emit " "; emit p.binderName
       emit ")"
+    let opts ← getOptions
+    let canElideUniqueChecks :=
+      !isBoxedName decl.name &&
+      !Uniqueness.compiler.unique.debug.get opts &&
+      !Uniqueness.isFailedDecl env decl.name
+    let (uniqueMutSites, uniqueResetTokens) ←
+      if canElideUniqueChecks then collectUniqueElisionSites decl code else pure ({}, {})
+    let currLetValues := collectLetValuesMap code
     let doFrameWipe := (isSecret || scrubBytes?.isSome) && !ps.isEmpty
     if doFrameWipe then
       modify fun s => { s with usedSecretFrameWipe := true }
+
+    if let some (sroaStructName, plan) := (← read).localLoopPlans[decl.name]? then
+      let sroaFnName := baseName ++ "___sroa"
+      let sroaRetCType := if plan.returnsAcc then "void" else decl.type.toCType
+      let mut stackLocalOrder := collectStackLocals code
+      let mut stackLocals := stackLocalOrder.foldl (init := ({} : Std.HashMap FVarId StackLocalInfo))
+        fun acc sl => acc.insert sl.fvarId sl
+      let mut sroaVarLookup : Std.HashMap FVarId (String × Bool × StackAlloc.LoopAccShape × Array Nat) := {}
+      for (fv, path) in plan.varPaths do
+        sroaVarLookup := sroaVarLookup.insert fv ("_sroa_acc", true, plan.shape, path)
+      let mut sroaElidedBoxes := plan.unboxedBoxes
+      let sroaKnownUnshared := plan.knownUnshared.union plan.knownUnsharedParams
+      let mut sroaByCallId : Std.HashMap FVarId (Nat × String × StackAlloc.CallerSroaCall) := {}
+      let mut callerSroaDecls : Array (String × String) := #[]
+      if !isSecret && scrubBytes?.isNone then
+        -- Promote per-iteration non-escaping ctors inside the flat `goto _start;` loop frame.
+        let extraLoopStack ← StackAlloc.collectTailLoopStackLocalCtors decl
+        if !extraLoopStack.isEmpty then
+          let bNames := collectBinderNamesMap code
+          for (fv, info) in extraLoopStack do
+            if !stackLocals.contains fv && !sroaVarLookup.contains fv && !sroaElidedBoxes.contains fv then
+              let bn := bNames.getD fv `stack_loop
+              let sl : StackLocalInfo := { fvarId := fv, binderName := bn, ctorInfo := info }
+              stackLocals := stackLocals.insert fv sl
+              stackLocalOrder := stackLocalOrder.push sl
+        -- Also lower non-overlapping calls to inner `___sroa` loops inside this `___sroa` body.
+        let ctxRead ← read
+        let planOnlyMap : Std.HashMap Name StackAlloc.LoopAccPlan :=
+          ctxRead.localLoopPlans.fold (init := {}) fun acc k (_, p) => acc.insert k p
+        let rawCallerCalls ← StackAlloc.analyzeCallerSroaCalls planOnlyMap decl
+        let mut activeCallerCalls : Array StackAlloc.CallerSroaCall := #[]
+        for sc in rawCallerCalls do
+          let mut overlaps := sroaVarLookup.contains sc.callLetId || sroaElidedBoxes.contains sc.callLetId
+          for (fv, _) in sc.elidedInitNodes do
+            if sroaVarLookup.contains fv || sroaElidedBoxes.contains fv || stackLocals.contains fv then
+              overlaps := true
+          for (bx, _) in sc.elidedInitBoxes do
+            if sroaVarLookup.contains bx || sroaElidedBoxes.contains bx then
+              overlaps := true
+          for (fv, _) in sc.resPaths do
+            if sroaVarLookup.contains fv || sroaElidedBoxes.contains fv then
+              overlaps := true
+          if !overlaps then
+            if let some (structName, _) := ctxRead.localLoopPlans[sc.calleeName]? then
+              let idx := activeCallerCalls.size
+              let varName := s!"_sroa_c_{idx}"
+              activeCallerCalls := activeCallerCalls.push sc
+              callerSroaDecls := callerSroaDecls.push (structName, varName)
+              sroaByCallId := sroaByCallId.insert sc.callLetId (idx, structName, sc)
+              for (fv, path) in sc.elidedInitNodes do
+                sroaVarLookup := sroaVarLookup.insert fv (varName, false, sc.plan.shape, path)
+              for (bx, val) in sc.elidedInitBoxes do
+                sroaElidedBoxes := sroaElidedBoxes.insert bx val
+              for (fv, path) in sc.resPaths do
+                sroaVarLookup := sroaVarLookup.insert fv (varName, false, sc.plan.shape, path)
+        if !activeCallerCalls.isEmpty then
+          let existingIds := stackLocals.fold (init := ({} : FVarIdSet)) fun acc k _ => acc.insert k
+          let extraRo ← StackAlloc.collectReadOnlyLoopBorrowCtors activeCallerCalls existingIds decl
+          if !extraRo.isEmpty then
+            let bNames := collectBinderNamesMap code
+            for (fv, info) in extraRo do
+              if !sroaVarLookup.contains fv && !sroaElidedBoxes.contains fv then
+                let bn := bNames.getD fv `stack_ro
+                let sl : StackLocalInfo := { fvarId := fv, binderName := bn, ctorInfo := info }
+                stackLocals := stackLocals.insert fv sl
+                stackLocalOrder := stackLocalOrder.push sl
+      -- 1. Emit `static <ret> <baseName>___sroa(..., <sroaStructName>* _sroa_acc)`
+      emit "static "; emit sroaRetCType; emit " "; emit sroaFnName; emit "("
+      let mut emittedParam := false
+      for h : i in 0...ps.size do
+        if i != plan.accIdx && !ps[i].type.isVoid then
+          if emittedParam then emit ", "
+          emit ps[i].type.toCType; emit " "; emit ps[i].binderName
+          emittedParam := true
+      if emittedParam then emit ", "
+      emit sroaStructName; emit "* _sroa_acc)"
+      withEmitBlock do
+        for (structName, varName) in callerSroaDecls do
+          emitLn s!"{structName} {varName};"
+        for sl in stackLocalOrder do
+          let sname ← stackStorageName sl.binderName
+          let numPtrWords := sl.ctorInfo.size + sl.ctorInfo.usize
+          emitLn s!"LEAN_STACK_CTOR({sname}, {numPtrWords}, {sl.ctorInfo.ssize});"
+        emitLn "_start:"
+        withReader (fun ctx => {
+          ctx with
+            currFn := decl.name
+            currParams := ps
+            secretWipeMap := wipeMap
+            stackLocals
+            stackLocalOrder
+            wipeSecretFrame := false
+            canElideUniqueChecks
+            uniqueMutSites
+            uniqueResetTokens
+            sroaVarLookup
+            sroaElidedBoxes
+            sroaKnownUnshared
+            sroaElidedIncs := plan.elidedIncs
+            sroaElidedDecs := plan.elidedDecs
+            sroaByCallId
+            currLetValues
+            activeSroaAccIdx? := some plan.accIdx
+            activeSroaReturnsAcc := plan.returnsAcc
+        }) do
+          emitCode code
+      -- 2. Emit exported ABI wrapper `LEAN_EXPORT <ret> <baseName>(...)`
+      emit "LEAN_EXPORT "; emit decl.type.toCType; emit " "; emit baseName
+      emitParamList
+      withEmitBlock do
+        emitLn s!"{sroaStructName} _sroa_acc;"
+        let accParamName ← EmitToString.toEmitString ps[plan.accIdx]!.binderName
+        emitUnpackConsume plan.shape "_sroa_acc" false accParamName
+        if !plan.returnsAcc then
+          emit decl.type.toCType; emit " _sroa_ret = "
+        emit sroaFnName; emit "("
+        let mut emittedArg := false
+        for h : i in 0...ps.size do
+          if i != plan.accIdx && !ps[i].type.isVoid then
+            if emittedArg then emit ", "
+            emit ps[i].binderName
+            emittedArg := true
+        if emittedArg then emit ", "
+        emitLn "&_sroa_acc);"
+        if plan.returnsAcc then
+          emitLn "lean_object* _sroa_res;"
+          emitPackAlloc plan.shape "_sroa_acc" false "_sroa_res"
+          emitLn "return _sroa_res;"
+        else
+          emitLn "return _sroa_ret;"
+      return ()
+
     let emitBody : EmitM Unit := do
       let code ← if isSecret || scrubBytes?.isSome then hoistScalarCtorAllocs code else pure code
-      let stackLocalOrder := collectStackLocals code
-      let stackLocals := stackLocalOrder.foldl (init := ({} : Std.HashMap FVarId StackLocalInfo))
+      let mut stackLocalOrder := collectStackLocals code
+      let mut stackLocals := stackLocalOrder.foldl (init := ({} : Std.HashMap FVarId StackLocalInfo))
         fun acc sl => acc.insert sl.fvarId sl
+      let mut sroaVarLookup : Std.HashMap FVarId (String × Bool × StackAlloc.LoopAccShape × Array Nat) := {}
+      let mut sroaElidedBoxes : Std.HashMap FVarId FVarId := {}
+      let mut sroaKnownUnshared : FVarIdSet := {}
+      let mut sroaElidedIncs : FVarIdSet := {}
+      let mut sroaElidedDecs : FVarIdSet := {}
+      let mut sroaByCallId : Std.HashMap FVarId (Nat × String × StackAlloc.CallerSroaCall) := {}
+      let mut callerSroaDecls : Array (String × String) := #[]
+      let mut jpSroaDecl? : Option String := none
+      if !isSecret && scrubBytes?.isNone && !isBoxedName decl.name then
+        let ctxRead ← read
+        let planOnlyMap : Std.HashMap Name StackAlloc.LoopAccPlan :=
+          ctxRead.localLoopPlans.fold (init := {}) fun acc k (_, p) => acc.insert k p
+        let callerCalls ← StackAlloc.analyzeCallerSroaCalls planOnlyMap decl
+        for h : idx in 0...callerCalls.size do
+          let sc := callerCalls[idx]
+          if let some (structName, _) := ctxRead.localLoopPlans[sc.calleeName]? then
+            let varName := s!"_sroa_c_{idx}"
+            callerSroaDecls := callerSroaDecls.push (structName, varName)
+            sroaByCallId := sroaByCallId.insert sc.callLetId (idx, structName, sc)
+            for (fv, path) in sc.elidedInitNodes do
+              sroaVarLookup := sroaVarLookup.insert fv (varName, false, sc.plan.shape, path)
+            for (bx, val) in sc.elidedInitBoxes do
+              sroaElidedBoxes := sroaElidedBoxes.insert bx val
+            for (fv, path) in sc.resPaths do
+              sroaVarLookup := sroaVarLookup.insert fv (varName, false, sc.plan.shape, path)
+        if !callerCalls.isEmpty then
+          let existingIds := stackLocals.fold (init := ({} : FVarIdSet)) fun acc k _ => acc.insert k
+          let extraStack ← StackAlloc.collectReadOnlyLoopBorrowCtors callerCalls existingIds decl
+          if !extraStack.isEmpty then
+            let bNames := collectBinderNamesMap code
+            for (fv, info) in extraStack do
+              let bn := bNames.getD fv `stack_ro
+              let sl : StackLocalInfo := { fvarId := fv, binderName := bn, ctorInfo := info }
+              stackLocals := stackLocals.insert fv sl
+              stackLocalOrder := stackLocalOrder.push sl
+        else if let some jplan ← StackAlloc.analyzeJpLoopAcc decl then
+          jpSroaDecl? := some s!"struct \{ {renderSroaStructFields jplan.leaves}} _sroa_jp;"
+          for (fv, path) in jplan.varPaths do
+            sroaVarLookup := sroaVarLookup.insert fv ("_sroa_jp", false, jplan.shape, path)
+          for (fv, path) in jplan.elidedInitNodes do
+            sroaVarLookup := sroaVarLookup.insert fv ("_sroa_jp", false, jplan.shape, path)
+          for (bx, val) in jplan.elidedInitBoxes do
+            sroaElidedBoxes := sroaElidedBoxes.insert bx val
+          for (bx, val) in jplan.unboxedBoxes do
+            sroaElidedBoxes := sroaElidedBoxes.insert bx val
+          sroaKnownUnshared := jplan.knownUnshared.union jplan.knownUnsharedParams
+          sroaElidedIncs := jplan.elidedIncs
+          sroaElidedDecs := jplan.elidedDecs
       withEmitBlock do
         if psNoVoid.size > closureMaxArgs && isBoxedName decl.name then
           psNoVoid.size.forM fun i _ => do
             let p := psNoVoid[i]
             emit "lean_object* "; emit p.binderName; emit " = _args["; emit i; emitLn "];"
+        for (structName, varName) in callerSroaDecls do
+          emitLn s!"{structName} {varName};"
+        if let some jpDeclStr := jpSroaDecl? then
+          emitLn jpDeclStr
         for sl in stackLocalOrder do
           let sname ← stackStorageName sl.binderName
           let numPtrWords := sl.ctorInfo.size + sl.ctorInfo.usize
@@ -2017,6 +2921,18 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
             stackLocals
             stackLocalOrder
             wipeSecretFrame := doFrameWipe
+            canElideUniqueChecks
+            uniqueMutSites
+            uniqueResetTokens
+            sroaVarLookup
+            sroaElidedBoxes
+            sroaKnownUnshared
+            sroaElidedIncs
+            sroaElidedDecs
+            sroaByCallId
+            currLetValues
+            activeSroaAccIdx? := none
+            activeSroaReturnsAcc := false
         }) do
           emitCode code
 
@@ -2066,7 +2982,6 @@ def emitFns : EmitM Unit := do
   (← getLocalDecls).forM go
 where
   go (decl : Decl .impure) : EmitM Unit := do
-    let decl ← decl.internalize (uniqueIdents := true)
     try
       emitDecl decl
     catch err =>
@@ -2319,6 +3234,33 @@ def secretFrameWipeMacros : String :=
   "#endif\n" ++
   "#endif\n"
 
+def prepareLoopAccPlans (localDecls : Array (Decl .impure)) :
+    EmitM (Std.HashMap Name (String × StackAlloc.LoopAccPlan) × String) := do
+  let env ← getEnv
+  let mut plans : Std.HashMap Name (String × StackAlloc.LoopAccPlan) := {}
+  let mut fwdDecls := ""
+  for decl in localDecls do
+    if hasInitAttr env decl.name || isSimpleGroundDecl env decl.name || isBoxedName decl.name then
+      continue
+    if isSecretFnForCodegen env decl.name || (Secret.getSecretScrubBytes? env decl.name).isSome then
+      continue
+    if let some plan ← StackAlloc.analyzeLoopAcc decl then
+      let idx ← modifyGet fun s => (s.sroaStructCounter, { s with sroaStructCounter := s.sroaStructCounter + 1 })
+      let structName := s!"_lean_sroa_t_{idx}"
+      plans := plans.insert decl.name (structName, plan)
+      let baseName ← toCName decl.name
+      let retCType := if plan.returnsAcc then "void" else decl.type.toCType
+      let mut paramTys : Array String := #[]
+      for h : i in 0...decl.params.size do
+        if i != plan.accIdx && !decl.params[i].type.isVoid then
+          paramTys := paramTys.push decl.params[i].type.toCType
+      paramTys := paramTys.push s!"{structName}*"
+      let paramsStr := String.intercalate ", " paramTys.toList
+      fwdDecls := fwdDecls ++
+        s!"typedef struct \{ {renderSroaStructFields plan.leaves}} {structName};\n" ++
+        s!"static {retCType} {baseName}___sroa({paramsStr});\n"
+  return (plans, fwdDecls)
+
 def main : EmitM Unit := do
   emitFileHeader
   let afterHeader := (← get).buf
@@ -2326,11 +3268,14 @@ def main : EmitM Unit := do
   emitFnDecls
   let declsBuf := (← get).buf
   modify fun s => { s with buf := "" }
-  emitFns
+  let localDecls ← (← getLocalDecls).mapM (·.internalize (uniqueIdents := true))
+  let (localLoopPlans, sroaFwdDecls) ← prepareLoopAccPlans localDecls
+  withReader (fun ctx => { ctx with localDecls, localLoopPlans }) do
+    emitFns
   let st ← get
   let fnsBuf := st.buf
   let frameWipePrefix := if st.usedSecretFrameWipe then secretFrameWipeMacros else ""
-  modify fun s => { s with buf := afterHeader ++ frameWipePrefix ++ declsBuf ++ st.secretWipeHelperDecls ++ st.secretWipeHelperDefs ++ fnsBuf }
+  modify fun s => { s with buf := afterHeader ++ frameWipePrefix ++ declsBuf ++ sroaFwdDecls ++ st.secretWipeHelperDecls ++ st.secretWipeHelperDefs ++ fnsBuf }
   if (← getEnv).header.isModule then
     emitInitFn (phases := .runtime)
     emitInitFn (phases := .comptime)

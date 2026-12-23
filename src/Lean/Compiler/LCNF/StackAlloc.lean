@@ -606,6 +606,37 @@ partial def codeHasDecOn (v : FVarId) (c : Code .impure) : Bool :=
   | .cases cs => cs.alts.any fun alt => codeHasDecOn v alt.getCode
   | .return .. | .jmp .. | .unreach .. => false
 
+/-- Return `true` iff `x` occurs free (or before any binder of `x`) in `c`. -/
+partial def codeUsesVarFree (x : FVarId) (c : Code .impure) : Bool :=
+  match c with
+  | .let ld k =>
+    letMentions ld.value || (ld.fvarId != x && codeUsesVarFree x k)
+  | .jp jpDecl k =>
+    let shadowed := jpDecl.params.any (·.fvarId == x)
+    (!shadowed && codeUsesVarFree x jpDecl.value) || codeUsesVarFree x k
+  | .jmp _ args =>
+    args.any fun | .fvar y => y == x | .erased => false
+  | .cases cs =>
+    cs.discr == x || cs.alts.any fun alt => codeUsesVarFree x alt.getCode
+  | .return retVar => retVar == x
+  | .unreach _ => false
+  | .oset target _ y k =>
+    target == x || (match y with | .fvar z => z == x | .erased => false) || codeUsesVarFree x k
+  | .uset target _ y k | .sset target _ _ y _ k =>
+    target == x || y == x || codeUsesVarFree x k
+  | .setTag target _ k | .inc target _ _ _ k | .dec target _ _ _ _ k | .del target k =>
+    target == x || codeUsesVarFree x k
+where
+  letMentions (v : LetValue .impure) : Bool :=
+    match v with
+    | .oproj _ y | .uproj _ y | .sproj _ _ y | .reset _ y | .box _ y | .unbox y | .isShared y =>
+      y == x
+    | .ctor _ args | .fap _ args | .pap _ args =>
+      args.any fun | .fvar y => y == x | .erased => false
+    | .fvar f args | .reuse f _ _ args =>
+      f == x || args.any fun | .fvar y => y == x | .erased => false
+    | .lit _ | .erased => false
+
 /--
 Verify exact single-allocation lexical lifecycle and per-site join-point loop safety for candidate
 `x` across `code`, matching `Verification.checkPromotedCode` 1-to-1:
@@ -633,26 +664,6 @@ where
       f == x || args.any fun | .fvar y => y == x | .erased => false
     | .lit _ | .erased => false
 
-  codeUsesVarFree (c : Code .impure) : Bool :=
-    match c with
-    | .let ld k =>
-      letValueMentions ld.value || (ld.fvarId != x && codeUsesVarFree k)
-    | .jp jpDecl k =>
-      let shadowed := jpDecl.params.any (·.fvarId == x)
-      (!shadowed && codeUsesVarFree jpDecl.value) || codeUsesVarFree k
-    | .jmp _ args =>
-      args.any fun | .fvar y => y == x | .erased => false
-    | .cases cs =>
-      cs.discr == x || cs.alts.any fun alt => codeUsesVarFree alt.getCode
-    | .return retVar => retVar == x
-    | .unreach _ => false
-    | .oset target _ y k =>
-      target == x || (match y with | .fvar z => z == x | .erased => false) || codeUsesVarFree k
-    | .uset target _ y k | .sset target _ _ y _ k =>
-      target == x || y == x || codeUsesVarFree k
-    | .setTag target _ k | .inc target _ _ _ k | .dec target _ _ _ _ k | .del target k =>
-      target == x || codeUsesVarFree k
-
   go (jpLive : Std.HashMap FVarId Bool) (live : Bool) (c : Code .impure) : Bool :=
     match c with
     | .let ld k =>
@@ -677,7 +688,7 @@ where
         false
       else
         let isLoop := codeJumpsTo jpDecl.fvarId jpDecl.value
-        let entryLive := codeUsesVarFree jpDecl.value
+        let entryLive := codeUsesVarFree x jpDecl.value
         if isLoop && entryLive then
           false
         else
@@ -898,6 +909,1585 @@ def runOnDecl (sccNames : NameSet) (isRecScc : Bool) (decl : Decl .impure) :
     return decl
   let value ← decl.value.mapCodeM (applyStackLocals decl.name promoted)
   return { decl with value }
+
+/-! ## Generalized Loop-Carried Accumulator SROA Analysis (`#20`) -/
+
+/-- Recursive layout tree for a loop-carried accumulator (struct or nested `Prod`/tuple). -/
+inductive LoopAccShape where
+  /-- Fixed-layout single-ctor pure-scalar struct (`info.size == 0`, `usize/ssize > 0`), e.g. `PackedPair`. -/
+  | scalarCtor (info : CtorInfo)
+  /-- Boxed scalar leaf (`box ty v` / `unbox`), e.g. boxed `UInt64` inside `Prod`. -/
+  | boxedScalar (ty : Expr)
+  /-- Single-ctor pure-object product/struct (`info.usize == 0 && info.ssize == 0`), e.g. `Prod.mk`. -/
+  | objCtor (info : CtorInfo) (fields : Array LoopAccShape)
+  /-- Opaque `lean_object*` leaf (`Nat`, `Array`, `ByteArray`, etc.). -/
+  | obj
+  deriving Inhabited
+
+/-- Flattened C struct leaf corresponding to one leaf of a `LoopAccShape`. -/
+inductive LoopAccLeaf where
+  | scalar (ty : Expr)
+  | sctor (info : CtorInfo)
+  | obj
+  deriving Inhabited
+
+/-- Maximum flattened leaf count for a loop-carried SROA accumulator struct. -/
+def maxLoopAccLeaves : Nat := 16
+
+/-- Return `true` iff `ty` is a scalar type supported for unboxed `LoopAccShape.boxedScalar`. -/
+def isSupportedBoxedScalarTy (ty : Expr) : Bool :=
+  ty == uint64 || ty == uint32 || ty == uint16 || ty == uint8 ||
+  ty == usize || ty == float || ty == float32
+
+/-- Return `true` iff `info.name` belongs to a single-constructor inductive type in `env`. -/
+def isSingleCtorInductive (env : Environment) (info : CtorInfo) : Bool :=
+  match env.find? info.name with
+  | some (.ctorInfo cv) =>
+    match env.find? cv.induct with
+    | some (.inductInfo iv) => iv.ctors.length == 1
+    | _ => false
+  | _ => false
+
+/-- Flatten all leaves of `s` left-to-right into a deterministic leaf array. -/
+partial def LoopAccShape.flatten (s : LoopAccShape) : Array LoopAccLeaf :=
+  go s #[]
+where
+  go (cur : LoopAccShape) (acc : Array LoopAccLeaf) : Array LoopAccLeaf :=
+    match cur with
+    | .scalarCtor info => acc.push (.sctor info)
+    | .boxedScalar ty => acc.push (.scalar ty)
+    | .obj => acc.push .obj
+    | .objCtor _ fields => fields.foldl (init := acc) fun a f => go f a
+
+/-- Total 8-byte stack words required by a `LoopAccShape` C struct. -/
+partial def LoopAccShape.stackWords (s : LoopAccShape) : Nat :=
+  match s with
+  | .scalarCtor info => ctorStackWords info
+  | .boxedScalar _ | .obj => 1
+  | .objCtor _ fields => fields.foldl (init := 0) fun acc f => acc + f.stackWords
+
+/-- Return the sub-shape at `path` inside `s`, if valid. -/
+partial def LoopAccShape.subShape? (s : LoopAccShape) (path : Array Nat) : Option LoopAccShape :=
+  go s 0
+where
+  go (cur : LoopAccShape) (idx : Nat) : Option LoopAccShape :=
+    if h : idx < path.size then
+      match cur with
+      | .objCtor _ fields =>
+        match fields[path[idx]]? with
+        | some child => go child (idx + 1)
+        | none => none
+      | _ => none
+    else
+      some cur
+
+/-- Return the flattened leaf index of `path` inside `s` (when `path` designates a leaf). -/
+partial def LoopAccShape.leafIndex? (s : LoopAccShape) (path : Array Nat) : Option Nat :=
+  (go s 0 0).1
+where
+  countLeaves (cur : LoopAccShape) : Nat :=
+    match cur with
+    | .objCtor _ fields => fields.foldl (init := 0) fun acc f => acc + countLeaves f
+    | _ => 1
+
+  go (cur : LoopAccShape) (depth : Nat) (base : Nat) : Option Nat × Nat :=
+    if h : depth < path.size then
+      match cur with
+      | .objCtor _ fields =>
+        let target := path[depth]
+        if target < fields.size then
+          Id.run do
+            let mut off := base
+            for i in 0...target do
+              off := off + countLeaves fields[i]!
+            return go fields[target]! (depth + 1) off
+        else
+          (none, base)
+      | _ => (none, base)
+    else
+      match cur with
+      | .objCtor .. => (none, base)
+      | _ => (some base, base + 1)
+
+/-- Collect all flattened leaf indices of `.obj` leaves strictly inside subtree `path`. -/
+partial def LoopAccShape.objLeafIndicesAt (s : LoopAccShape) (path : Array Nat) : Array Nat :=
+  let (startIdx, sub?) := locate s 0 0
+  match sub? with
+  | none => #[]
+  | some sub => (collectObj sub startIdx #[]).1
+where
+  countLeaves (cur : LoopAccShape) : Nat :=
+    match cur with
+    | .objCtor _ fields => fields.foldl (init := 0) fun acc f => acc + countLeaves f
+    | _ => 1
+
+  locate (cur : LoopAccShape) (depth : Nat) (base : Nat) : Nat × Option LoopAccShape :=
+    if h : depth < path.size then
+      match cur with
+      | .objCtor _ fields =>
+        let target := path[depth]
+        if target < fields.size then
+          Id.run do
+            let mut off := base
+            for i in 0...target do
+              off := off + countLeaves fields[i]!
+            return locate fields[target]! (depth + 1) off
+        else
+          (base, none)
+      | _ => (base, none)
+    else
+      (base, some cur)
+
+  collectObj (cur : LoopAccShape) (idx : Nat) (acc : Array Nat) : Array Nat × Nat :=
+    match cur with
+    | .obj => (acc.push idx, idx + 1)
+    | .scalarCtor _ | .boxedScalar _ => (acc, idx + 1)
+    | .objCtor _ fields =>
+      fields.foldl (init := (acc, idx)) fun (a, i) f => collectObj f i a
+
+/-- Verified plan to lower a self-tail-recursive function's loop-carried accumulator parameter
+    (`accIdx`) to a flat stack-allocated SROA struct (`___sroa` helper + exported ABI wrapper). -/
+structure LoopAccPlan where
+  accIdx : Nat
+  accParam : FVarId
+  shape : LoopAccShape
+  leaves : Array LoopAccLeaf
+  returnsAcc : Bool
+  /-- Maps every tracked node/leaf alias `FVarId` in `decl` to its path in `shape`. -/
+  varPaths : Std.HashMap FVarId (Array Nat)
+  /-- `isShared` `LetDecl.fvarId`s whose target is a tracked node (statically folded to `0`). -/
+  knownUnshared : FVarIdSet
+  /-- `resetjp` `isShared` parameter `FVarId`s statically folded to `0`. -/
+  knownUnsharedParams : FVarIdSet
+  /-- Maps `box ty val` `LetDecl.fvarId`s flowing exclusively into `.boxedScalar` leaf `oset`s
+      to their unboxed scalar `FVarId`. -/
+  unboxedBoxes : Std.HashMap FVarId FVarId
+  /-- Borrowed `@&` parameter indices of `decl` strictly read-only across the self-tail loop. -/
+  readOnlyBorrowParams : Array Nat
+  /-- Internal `.objCtor` `inc` variables cancelled 1-to-1 with fast-reset `dec`s (elided in `___sroa`). -/
+  elidedIncs : FVarIdSet := {}
+  /-- Internal `.objCtor` `dec` variables cancelled 1-to-1 with pre-reset `inc`s (elided in `___sroa`). -/
+  elidedDecs : FVarIdSet := {}
+  deriving Inhabited
+
+/-- Verified caller-side call site to a same-module `LoopAccPlan` `___sroa` helper. -/
+structure CallerSroaCall where
+  callLetId : FVarId
+  calleeName : Name
+  plan : LoopAccPlan
+  initArg : Arg .impure
+  /-- Fresh local `ctor` binders in the caller elided by writing directly into `_acc`. -/
+  elidedInitNodes : Std.HashMap FVarId (Array Nat)
+  /-- Fresh local `box ty val` binders in the caller elided into scalar stores (`bx ↦ val`). -/
+  elidedInitBoxes : Std.HashMap FVarId FVarId
+  /-- Maps `callLetId` and its derived `oproj` aliases in the caller to their path in `plan.shape`. -/
+  resPaths : Std.HashMap FVarId (Array Nat)
+  deriving Inhabited
+
+/-- Verified plan to lower a looping join point (`jp j`) accumulator parameter to a stack SROA struct. -/
+structure JpLoopAccPlan where
+  jpId : FVarId
+  accIdx : Nat
+  accParam : FVarId
+  shape : LoopAccShape
+  leaves : Array LoopAccLeaf
+  varPaths : Std.HashMap FVarId (Array Nat)
+  knownUnshared : FVarIdSet
+  knownUnsharedParams : FVarIdSet
+  unboxedBoxes : Std.HashMap FVarId FVarId
+  /-- Entry `ctor` binders elided directly into the `jp`'s stack SROA struct. -/
+  elidedInitNodes : Std.HashMap FVarId (Array Nat)
+  /-- Entry `box` binders elided directly into scalar fields (`bx ↦ val`). -/
+  elidedInitBoxes : Std.HashMap FVarId FVarId
+  /-- Internal `.objCtor` `inc` variables cancelled 1-to-1 with fast-reset `dec`s (elided in `_sroa_jp`). -/
+  elidedIncs : FVarIdSet := {}
+  /-- Internal `.objCtor` `dec` variables cancelled 1-to-1 with pre-reset `inc`s (elided in `_sroa_jp`). -/
+  elidedDecs : FVarIdSet := {}
+  deriving Inhabited
+
+/-- Split a 2-alternative `Bool` `cases` into `(falseBranch, trueBranch)`. -/
+def splitBoolCases (cs : Cases .impure) : Option (Code .impure × Code .impure) :=
+  if h : cs.alts.size = 2 then
+    match cs.alts[0], cs.alts[1] with
+    | .ctorAlt info0 c0, .ctorAlt info1 c1 =>
+      if info0.cidx == 0 && info1.cidx == 1 then some (c0, c1)
+      else if info0.cidx == 1 && info1.cidx == 0 then some (c1, c0)
+      else none
+    | .ctorAlt info0 c0, .default c1 =>
+      if info0.cidx == 0 then some (c0, c1)
+      else if info0.cidx == 1 then some (c1, c0)
+      else none
+    | .default c0, .ctorAlt info1 c1 =>
+      if info1.cidx == 0 then some (c1, c0)
+      else if info1.cidx == 1 then some (c0, c1)
+      else none
+    | _, _ => none
+  else
+    none
+
+/-- Return `true` iff `code` has `>= 1` self-tail-call to `selfName` with arity `arity`
+    and `0` non-tail calls or `pap`s targeting `selfName`. -/
+partial def hasStrictSelfTailCallsOnly (selfName : Name) (arity : Nat) (code : Code .impure) : Bool :=
+  let (tails, bad) := go code (0, false)
+  tails > 0 && !bad
+where
+  go (c : Code .impure) (st : Nat × Bool) : Nat × Bool :=
+    match c with
+    | .let ld k =>
+      match ld.value with
+      | .fap fn args =>
+        if fn == selfName then
+          match k with
+          | .return r =>
+            if r == ld.fvarId && args.size == arity then
+              (st.1 + 1, st.2)
+            else
+              (st.1, true)
+          | _ => (st.1, true)
+        else
+          go k st
+      | .pap fn _ =>
+        if fn == selfName then (st.1, true) else go k st
+      | _ => go k st
+    | .jp jd k => go k (go jd.value st)
+    | .cases cs => cs.alts.foldl (init := st) fun acc alt => go alt.getCode acc
+    | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. | .setTag (k := k) ..
+    | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. => go k st
+    | .return .. | .jmp .. | .unreach .. => st
+
+/-- Check that `c` is a pure `ExpandResetReuse` slow-reset arm: `inc* ; dec orig 1 ; jmp resetJp [◾, isShared]`. -/
+private partial def isPureSlowResetArm (orig : FVarId) (isSharedVar : FVarId) (c : Code .impure) :
+    Option FVarId :=
+  go c false
+where
+  go (cur : Code .impure) (sawDec : Bool) : Option FVarId :=
+    match cur with
+    | .inc _ 1 _ _ k => go k sawDec
+    | .dec x 1 _ _ _ k =>
+      if x == orig && !sawDec then go k true else none
+    | .jmp j args =>
+      if sawDec && args.size == 2 then
+        match args[0]!, args[1]! with
+        | .erased, .fvar s => if s == isSharedVar then some j else none
+        | _, _ => none
+      else none
+    | _ => none
+
+/-- Check that `c` is a pure `ExpandResetReuse` fast-reset arm:
+    `(let unused := oproj _ orig; dec unused 1)* ; jmp resetJp [orig, isShared]`. -/
+private partial def isPureFastResetArm (resetJp : FVarId) (orig : FVarId) (isSharedVar : FVarId)
+    (c : Code .impure) : Bool :=
+  match c with
+  | .let { fvarId := u, value := .oproj _ x, .. } (.dec y 1 _ _ _ k) =>
+    x == orig && y == u && isPureFastResetArm resetJp orig isSharedVar k
+  | .jmp j args =>
+    j == resetJp && args.size == 2 &&
+    args[0]! == .fvar orig && args[1]! == .fvar isSharedVar
+  | _ => false
+
+/-- Check that `c` is a pure `ExpandResetReuse` slow-reuse arm:
+    `let rfa := ctor info args ; (oset/uset/sset rfa ...)* ; jmp reuseJp [rfa]`,
+    returning `(reuseJp, info)`. -/
+private partial def extractSlowReuseCtor? (c : Code .impure) : Option (FVarId × CtorInfo) :=
+  match c with
+  | .let { fvarId := rfa, value := .ctor info _, .. } k =>
+    go rfa info k
+  | _ => none
+where
+  go (rfa : FVarId) (info : CtorInfo) (cur : Code .impure) : Option (FVarId × CtorInfo) :=
+    match cur with
+    | .oset x _ _ k | .uset x _ _ k | .sset x _ _ _ _ k =>
+      if x == rfa then go rfa info k else none
+    | .jmp j args =>
+      if args.size == 1 && args[0]! == .fvar rfa then some (j, info) else none
+    | _ => none
+
+/-- Check that `c` is a pure `ExpandResetReuse` fast-reuse arm:
+    `(oset/uset/sset/setTag tok ...)* ; jmp reuseJp [tok]`. -/
+private partial def isPureFastReuseArm (reuseJp : FVarId) (tok : FVarId) (c : Code .impure) : Bool :=
+  match c with
+  | .oset x _ _ k | .uset x _ _ k | .sset x _ _ _ _ k | .setTag x _ k =>
+    x == tok && isPureFastReuseArm reuseJp tok k
+  | .jmp j args =>
+    j == reuseJp && args.size == 1 && args[0]! == .fvar tok
+  | _ => false
+
+private structure LoopDiscState where
+  varPaths : Std.HashMap FVarId (Array Nat) := {}
+  ambiguousParams : FVarIdSet := {}
+  knownUnshared : FVarIdSet := {}
+  knownUnsharedParams : FVarIdSet := {}
+  isSharedPath : Std.HashMap FVarId (Array Nat) := {}
+  jpParams : Std.HashMap FVarId (Array (Param .impure)) := {}
+  pathCtor : Std.HashMap (Array Nat) CtorInfo := {}
+  pathUnboxTy : Std.HashMap (Array Nat) Expr := {}
+  boxDefs : Std.HashMap FVarId (Expr × FVarId) := {}
+  badScalarPaths : Std.HashSet (Array Nat) := {}
+  conflict : Bool := false
+
+/-- Analyze a verified strict self-tail-recursive `___sroa` declaration for per-iteration
+    non-escaping fixed-layout stack constructors (`allowRecDecl := true`, `sccNames := {decl.name}`).
+    Because `___sroa` executes in a single flat C `goto _start;` loop frame and `sccNames` rejects
+    any value passed across the self-tail-call, per-iteration temporaries never grow the stack. -/
+partial def collectTailLoopStackLocalCtors (decl : Decl .impure) :
+    CompilerM (Std.HashMap FVarId CtorInfo) := do
+  withOptions (fun opts => compiler.stackAlloc.allowRecursive.set opts true) do
+    collectStackLocalCtors (({} : NameSet).insert decl.name) decl (isRecScc := true)
+
+/-- Analyze a self-tail-recursive declaration `decl` for loop-carried struct/tuple SROA (`#20`). -/
+partial def analyzeLoopAcc (decl : Decl .impure) : CompilerM (Option LoopAccPlan) := do
+  let opts ← getOptions
+  let env ← getEnv
+  if !compiler.stackAlloc.get opts then return none
+  if isBoxedName decl.name || Uniqueness.compiler.unique.debug.get opts ||
+      Uniqueness.isFailedDecl env decl.name then
+    return none
+  let .code code := decl.value | return none
+  unless hasStrictSelfTailCallsOnly decl.name decl.params.size code do
+    return none
+  for h : accIdx in 0...decl.params.size do
+    let p := decl.params[accIdx]
+    if !p.borrow && p.type.isObj then
+      if let some plan ← tryParam env decl code accIdx p.fvarId then
+        return some plan
+  return none
+where
+  mergeCtor (st : LoopDiscState) (path : Array Nat) (info : CtorInfo) : LoopDiscState :=
+    match st.pathCtor[path]? with
+    | none => { st with pathCtor := st.pathCtor.insert path info }
+    | some prev => if prev == info then st else { st with conflict := true }
+
+  mergeUnboxTy (st : LoopDiscState) (path : Array Nat) (ty : Expr) : LoopDiscState :=
+    if !isSupportedBoxedScalarTy ty then
+      { st with badScalarPaths := st.badScalarPaths.insert path }
+    else
+      match st.pathUnboxTy[path]? with
+      | none => { st with pathUnboxTy := st.pathUnboxTy.insert path ty }
+      | some prev =>
+        if prev == ty then st else { st with badScalarPaths := st.badScalarPaths.insert path }
+
+  discover (c : Code .impure) (st : LoopDiscState) : LoopDiscState :=
+    if st.conflict then st else
+    match c with
+    | .let ld k =>
+      let st := match ld.value with
+        | .oproj i x =>
+          match st.varPaths[x]? with
+          | some π => { st with varPaths := st.varPaths.insert ld.fvarId (π.push i) }
+          | none => st
+        | .isShared x =>
+          match st.varPaths[x]? with
+          | some π =>
+            { st with
+              knownUnshared := st.knownUnshared.insert ld.fvarId
+              isSharedPath := st.isSharedPath.insert ld.fvarId π }
+          | none => st
+        | .unbox x =>
+          match st.varPaths[x]? with
+          | some π => mergeUnboxTy st π ld.type
+          | none => st
+        | .box ty v =>
+          { st with boxDefs := st.boxDefs.insert ld.fvarId (ty, v) }
+        | _ => st
+      discover k st
+    | .jp jd k =>
+      let st := { st with jpParams := st.jpParams.insert jd.fvarId jd.params }
+      let st := discover k st
+      discover jd.value st
+    | .jmp j args =>
+      match st.jpParams[j]? with
+      | none => st
+      | some ps =>
+        Id.run do
+          let mut st := st
+          for h : i in 0...ps.size do
+            if let some (.fvar x) := args[i]? then
+              let p := ps[i]
+              if let some π := st.varPaths[x]? then
+                unless st.ambiguousParams.contains p.fvarId do
+                  match st.varPaths[p.fvarId]? with
+                  | none => st := { st with varPaths := st.varPaths.insert p.fvarId π }
+                  | some prev =>
+                    if prev != π then
+                      st := { st with
+                        ambiguousParams := st.ambiguousParams.insert p.fvarId
+                        varPaths := st.varPaths.erase p.fvarId }
+              if let some π := st.isSharedPath[x]? then
+                st := { st with
+                  knownUnsharedParams := st.knownUnsharedParams.insert p.fvarId
+                  isSharedPath := st.isSharedPath.insert p.fvarId π }
+          return st
+    | .cases cs =>
+      if let some π := st.isSharedPath[cs.discr]? then
+        match splitBoolCases cs with
+        | none => { st with conflict := true }
+        | some (falseBr, trueBr) =>
+          let st := match extractSlowReuseCtor? trueBr with
+            | some (_, info) => mergeCtor st π info
+            | none => st
+          discover falseBr st
+      else
+        cs.alts.foldl (init := st) fun acc alt => discover alt.getCode acc
+    | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
+    | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k =>
+      discover k st
+    | .return .. | .unreach .. => st
+
+  buildShape (env : Environment) (st : LoopDiscState) (badScalars : Std.HashSet (Array Nat))
+      (path : Array Nat) : Option LoopAccShape :=
+    match st.pathCtor[path]? with
+    | some info =>
+      if !isSingleCtorInductive env info then none
+      else if info.size == 0 && (info.usize > 0 || info.ssize > 0) && isFixedLayoutStackCtor info then
+        some (.scalarCtor info)
+      else if info.usize == 0 && info.ssize == 0 && info.cidx == 0 && info.size > 0 && info.size <= 8 then
+        Id.run do
+          let mut fields : Array LoopAccShape := Array.emptyWithCapacity info.size
+          for i in 0...info.size do
+            let childPath := path.push i
+            match buildShape env st badScalars childPath with
+            | some ch => fields := fields.push ch
+            | none => return none
+          return some (.objCtor info fields)
+      else
+        none
+    | none =>
+      if path.isEmpty then
+        none
+      else if !badScalars.contains path then
+        match st.pathUnboxTy[path]? with
+        | some ty =>
+          if isSupportedBoxedScalarTy ty then some (.boxedScalar ty) else some .obj
+        | none => some .obj
+      else
+        some .obj
+
+  /-- Collect all `box` variables that flow into `oset` of `.boxedScalar` leaves, plus check whether
+      any `.boxedScalar` path is misused (so we can downgrade that path to `.obj`). -/
+  collectBoxUses (shape : LoopAccShape) (st : LoopDiscState) (c : Code .impure)
+      (targetBoxes : Std.HashMap FVarId (Array Nat × Expr)) (badPaths : Std.HashSet (Array Nat)) :
+      Std.HashMap FVarId (Array Nat × Expr) × Std.HashSet (Array Nat) :=
+    match c with
+    | .let ld k =>
+      let badPaths :=
+        match ld.value with
+        | .unbox x =>
+          match st.varPaths[x]? with
+          | some π =>
+            match shape.subShape? π with
+            | some (.boxedScalar ty) =>
+              if ld.type == ty then badPaths else badPaths.insert π
+            | _ => badPaths
+          | none => badPaths
+        | .oproj _ x | .uproj _ x | .sproj _ _ x | .reset _ x | .isShared x | .box _ x =>
+          match st.varPaths[x]? with
+          | some π =>
+            if shape.subShape? π matches some (.boxedScalar _) then badPaths.insert π else badPaths
+          | none => badPaths
+        | .ctor _ args | .fap _ args | .pap _ args =>
+          args.foldl (init := badPaths) fun bp a =>
+            match a with
+            | .fvar x =>
+              match st.varPaths[x]? with
+              | some π => if shape.subShape? π matches some (.boxedScalar _) then bp.insert π else bp
+              | none => bp
+            | .erased => bp
+        | .fvar f args | .reuse f _ _ args =>
+          let bp := match st.varPaths[f]? with
+            | some π => if shape.subShape? π matches some (.boxedScalar _) then badPaths.insert π else badPaths
+            | none => badPaths
+          args.foldl (init := bp) fun bp a =>
+            match a with
+            | .fvar x =>
+              match st.varPaths[x]? with
+              | some π => if shape.subShape? π matches some (.boxedScalar _) then bp.insert π else bp
+              | none => bp
+            | .erased => bp
+        | .lit _ | .erased => badPaths
+      collectBoxUses shape st k targetBoxes badPaths
+    | .jp jd k =>
+      let (tb, bp) := collectBoxUses shape st k targetBoxes badPaths
+      collectBoxUses shape st jd.value tb bp
+    | .jmp _ args =>
+      let bp := args.foldl (init := badPaths) fun bp a =>
+        match a with
+        | .fvar x =>
+          match st.varPaths[x]? with
+          | some π => if shape.subShape? π matches some (.boxedScalar _) then bp.insert π else bp
+          | none => bp
+        | .erased => bp
+      (targetBoxes, bp)
+    | .cases cs =>
+      if st.isSharedPath.contains cs.discr then
+        match splitBoolCases cs with
+        | some (falseBr, _) => collectBoxUses shape st falseBr targetBoxes badPaths
+        | none => (targetBoxes, badPaths)
+      else
+        let bp := match st.varPaths[cs.discr]? with
+          | some π => if shape.subShape? π matches some (.boxedScalar _) then badPaths.insert π else badPaths
+          | none => badPaths
+        cs.alts.foldl (init := (targetBoxes, bp)) fun (tb, b) alt =>
+          collectBoxUses shape st alt.getCode tb b
+    | .oset x i y k =>
+      let (tb, bp) :=
+        match st.varPaths[x]? with
+        | some π =>
+          let childPath := π.push i
+          match shape.subShape? childPath with
+          | some (.boxedScalar ty) =>
+            match y with
+            | .fvar yv =>
+              if let some (bty, _) := st.boxDefs[yv]? then
+                if bty == ty then
+                  (targetBoxes.insert yv (childPath, ty), badPaths)
+                else
+                  (targetBoxes, badPaths.insert childPath)
+              else if let some yπ := st.varPaths[yv]? then
+                match shape.subShape? yπ with
+                | some (.boxedScalar yty) =>
+                  if yty == ty then (targetBoxes, badPaths)
+                  else (targetBoxes, badPaths.insert childPath)
+                | _ => (targetBoxes, badPaths.insert childPath)
+              else
+                (targetBoxes, badPaths.insert childPath)
+            | .erased => (targetBoxes, badPaths.insert childPath)
+          | _ =>
+            match y with
+            | .fvar yv =>
+              match st.varPaths[yv]? with
+              | some yπ =>
+                if shape.subShape? yπ matches some (.boxedScalar _) then
+                  (targetBoxes, badPaths.insert yπ)
+                else (targetBoxes, badPaths)
+              | none => (targetBoxes, badPaths)
+            | .erased => (targetBoxes, badPaths)
+        | none =>
+          match y with
+          | .fvar yv =>
+            match st.varPaths[yv]? with
+            | some yπ =>
+              if shape.subShape? yπ matches some (.boxedScalar _) then
+                (targetBoxes, badPaths.insert yπ)
+              else (targetBoxes, badPaths)
+            | none => (targetBoxes, badPaths)
+          | .erased => (targetBoxes, badPaths)
+      collectBoxUses shape st k tb bp
+    | .inc x _ _ _ k | .del x k | .setTag x _ k =>
+      let bp := match st.varPaths[x]? with
+        | some π => if shape.subShape? π matches some (.boxedScalar _) then badPaths.insert π else badPaths
+        | none => badPaths
+      collectBoxUses shape st k targetBoxes bp
+    | .dec x n _ _ _ k =>
+      let bp := match st.varPaths[x]? with
+        | some π =>
+          if n != 1 && (shape.subShape? π matches some (.boxedScalar _)) then badPaths.insert π else badPaths
+        | none => badPaths
+      collectBoxUses shape st k targetBoxes bp
+    | .uset _ _ _ k | .sset _ _ _ _ _ k =>
+      collectBoxUses shape st k targetBoxes badPaths
+    | .return x =>
+      let bp := match st.varPaths[x]? with
+        | some π => if shape.subShape? π matches some (.boxedScalar _) then badPaths.insert π else badPaths
+        | none => badPaths
+      (targetBoxes, bp)
+    | .unreach _ => (targetBoxes, badPaths)
+
+  /-- Ensure no `box` variable in `targetBoxes` is used anywhere outside `oset` into its `.boxedScalar` leaf. -/
+  pruneEscapingBoxes (shape : LoopAccShape) (st : LoopDiscState) (c : Code .impure)
+      (targetBoxes : Std.HashMap FVarId (Array Nat × Expr)) (badPaths : Std.HashSet (Array Nat)) :
+      Std.HashSet (Array Nat) :=
+    let killIfBox (bp : Std.HashSet (Array Nat)) (x : FVarId) : Std.HashSet (Array Nat) :=
+      match targetBoxes[x]? with
+      | some (π, _) => bp.insert π
+      | none => bp
+    let killArgIfBox (bp : Std.HashSet (Array Nat)) (a : Arg .impure) : Std.HashSet (Array Nat) :=
+      match a with | .fvar x => killIfBox bp x | .erased => bp
+    match c with
+    | .let ld k =>
+      let bp := match ld.value with
+        | .oproj _ y | .uproj _ y | .sproj _ _ y | .reset _ y | .isShared y | .box _ y | .unbox y =>
+          killIfBox badPaths y
+        | .ctor _ args | .fap _ args | .pap _ args => args.foldl killArgIfBox badPaths
+        | .fvar f args | .reuse f _ _ args => args.foldl killArgIfBox (killIfBox badPaths f)
+        | .lit _ | .erased => badPaths
+      pruneEscapingBoxes shape st k targetBoxes bp
+    | .jp jd k =>
+      let bp := pruneEscapingBoxes shape st k targetBoxes badPaths
+      pruneEscapingBoxes shape st jd.value targetBoxes bp
+    | .jmp _ args => args.foldl killArgIfBox badPaths
+    | .cases cs =>
+      if st.isSharedPath.contains cs.discr then
+        match splitBoolCases cs with
+        | some (falseBr, _) => pruneEscapingBoxes shape st falseBr targetBoxes badPaths
+        | none => badPaths
+      else
+        let bp := killIfBox badPaths cs.discr
+        cs.alts.foldl (init := bp) fun acc alt => pruneEscapingBoxes shape st alt.getCode targetBoxes acc
+    | .oset x i y k =>
+      let bp := killIfBox badPaths x
+      let bp := match y with
+        | .fvar yv =>
+          match targetBoxes[yv]?, st.varPaths[x]? with
+          | some (tπ, _), some xπ =>
+            if xπ.push i == tπ then bp else bp.insert tπ
+          | some (tπ, _), none => bp.insert tπ
+          | none, _ => bp
+        | .erased => bp
+      pruneEscapingBoxes shape st k targetBoxes bp
+    | .uset x _ y k | .sset x _ _ y _ k =>
+      pruneEscapingBoxes shape st k targetBoxes (killIfBox (killIfBox badPaths x) y)
+    | .setTag x _ k | .inc x _ _ _ k | .dec x _ _ _ _ k | .del x k =>
+      pruneEscapingBoxes shape st k targetBoxes (killIfBox badPaths x)
+    | .return x => killIfBox badPaths x
+    | .unreach _ => badPaths
+
+  /-- Check if `x` is a virtual (non-`.obj`) tracked var or unboxed box that must not escape. -/
+  isVirtualVar (shape : LoopAccShape) (st : LoopDiscState) (unboxedBoxes : Std.HashMap FVarId FVarId)
+      (x : FVarId) : Bool :=
+    unboxedBoxes.contains x ||
+    match st.varPaths[x]? with
+    | some π => !(shape.subShape? π matches some .obj)
+    | none => false
+
+  argNoVirtual (shape : LoopAccShape) (st : LoopDiscState) (unboxedBoxes : Std.HashMap FVarId FVarId)
+      (a : Arg .impure) : Bool :=
+    match a with
+    | .fvar x => !isVirtualVar shape st unboxedBoxes x
+    | .erased => true
+
+  mergeRet (cur : Option Bool) (r : Bool) : Option (Option Bool) :=
+    match cur with
+    | none => some (some r)
+    | some prev => if prev == r then some (some r) else none
+
+  findFastReuseTok? (reuseJp : FVarId) (c : Code .impure) : Option FVarId :=
+    match c with
+    | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k =>
+      findFastReuseTok? reuseJp k
+    | .jmp j args =>
+      if j == reuseJp && args.size == 1 then
+        match args[0]! with | .fvar t => some t | .erased => none
+      else none
+    | _ => none
+
+  isPathPrefix (pre path : Array Nat) : Bool :=
+    if pre.size > path.size then false
+    else Id.run do
+      for h : i in 0...pre.size do
+        if pre[i] != path[i]! then return false
+      return true
+
+  hasPendingAncestorInc (pendingIncs : Std.HashMap (Array Nat) Nat) (path : Array Nat) : Bool :=
+    pendingIncs.fold (init := false) fun acc p n => acc || (n > 0 && isPathPrefix p path)
+
+  samePendingIncs (a b : Std.HashMap (Array Nat) Nat) : Bool :=
+    a.size == b.size && a.fold (init := true) fun acc k v => acc && b[k]? == some v
+
+  verifyFastPathGo (decl : Decl .impure) (accIdx : Nat) (shape : LoopAccShape) (st : LoopDiscState)
+      (unboxedBoxes : Std.HashMap FVarId FVarId) (sccNames : NameSet)
+      (resetSrc : Std.HashMap FVarId FVarId)
+      (jpState : Std.HashMap FVarId (Bool × Std.HashMap (Array Nat) Nat))
+      (c : Code .impure) (rootDecd : Bool) (pendingIncs : Std.HashMap (Array Nat) Nat)
+      (elidedIncs elidedDecs : FVarIdSet) (retKind? : Option Bool) :
+      CompilerM (Bool × Option Bool × Std.HashMap FVarId (Bool × Std.HashMap (Array Nat) Nat) × FVarIdSet × FVarIdSet) := do
+    let fail := pure (false, retKind?, jpState, elidedIncs, elidedDecs)
+    match c with
+    | .let ld k =>
+      -- Check self-tail-call
+      if let .fap fn args := ld.value then
+        if fn == decl.name then
+          match k with
+          | .return r =>
+            if r != ld.fvarId || args.size != decl.params.size || rootDecd || !pendingIncs.isEmpty then
+              return (false, retKind?, jpState, elidedIncs, elidedDecs)
+            let accArgOk := match args[accIdx]? with
+              | some (.fvar v) => st.varPaths[v]? == some #[]
+              | _ => false
+            if !accArgOk then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+            for h : i in 0...args.size do
+              if i != accIdx && !argNoVirtual shape st unboxedBoxes args[i] then
+                return (false, retKind?, jpState, elidedIncs, elidedDecs)
+            return (true, retKind?, jpState, elidedIncs, elidedDecs)
+          | _ => return (false, retKind?, jpState, elidedIncs, elidedDecs)
+      let mut resetSrc := resetSrc
+      let ok ← match ld.value with
+        | .oproj i x =>
+          match st.varPaths[x]? with
+          | some π =>
+            match shape.subShape? π with
+            | some (.objCtor info _) => pure (i < info.size && !rootDecd)
+            | some .obj => pure true
+            | _ => pure false
+          | none => pure (!unboxedBoxes.contains x)
+        | .uproj _ x | .sproj _ _ x =>
+          match st.varPaths[x]? with
+          | some π =>
+            match shape.subShape? π with
+            | some (.scalarCtor _) => pure (!rootDecd)
+            | some .obj => pure true
+            | _ => pure false
+          | none => pure (!unboxedBoxes.contains x)
+        | .isShared x =>
+          if st.knownUnshared.contains ld.fvarId then
+            resetSrc := resetSrc.insert ld.fvarId x
+            pure (!rootDecd)
+          else
+            pure (!isVirtualVar shape st unboxedBoxes x)
+        | .unbox x =>
+          match st.varPaths[x]? with
+          | some π =>
+            match shape.subShape? π with
+            | some (.boxedScalar ty) => pure (ld.type == ty)
+            | some .obj => pure true
+            | _ => pure false
+          | none => pure (!unboxedBoxes.contains x)
+        | .box _ v =>
+          pure (!isVirtualVar shape st unboxedBoxes v)
+        | .fap fn args =>
+          let mut allOk := true
+          for h : i in 0...args.size do
+            if let .fvar x := args[i] then
+              if unboxedBoxes.contains x then
+                allOk := false
+              else if let some π := st.varPaths[x]? then
+                match shape.subShape? π with
+                | some .obj => pure ()
+                | some (.scalarCtor _) =>
+                  if rootDecd || !(← canBorrowStackArg sccNames fn i (some args.size)) then
+                    allOk := false
+                | _ => allOk := false
+          pure allOk
+        | .ctor _ args | .pap _ args =>
+          pure (args.all (argNoVirtual shape st unboxedBoxes))
+        | .fvar f args | .reuse f _ _ args =>
+          pure (!isVirtualVar shape st unboxedBoxes f && args.all (argNoVirtual shape st unboxedBoxes))
+        | .reset _ x =>
+          pure (!isVirtualVar shape st unboxedBoxes x)
+        | .lit _ | .erased => pure true
+      if !ok then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+      verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs elidedIncs elidedDecs retKind?
+    | .jp jd k =>
+      if codeJumpsTo jd.fvarId jd.value then
+        return (false, retKind?, jpState, elidedIncs, elidedDecs)
+      let (okK, retKind?, jpState, elidedIncs, elidedDecs) ←
+        verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs elidedIncs elidedDecs retKind?
+      if !okK then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+      match jpState[jd.fvarId]? with
+      | some (jpRootDecd, jpPending) =>
+        verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState jd.value jpRootDecd jpPending elidedIncs elidedDecs retKind?
+      | none =>
+        -- Unreachable on the fast path; still verify with current state to stay fail-closed.
+        verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState jd.value rootDecd pendingIncs elidedIncs elidedDecs retKind?
+    | .jmp j args =>
+      let some ps := st.jpParams[j]? | return (false, retKind?, jpState, elidedIncs, elidedDecs)
+      if hsz : args.size != ps.size then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+      for h : i in 0...args.size do
+        let p := ps[i]!
+        match args[i] with
+        | .fvar x =>
+          if st.isSharedPath.contains x then
+            unless st.knownUnsharedParams.contains p.fvarId do return (false, retKind?, jpState, elidedIncs, elidedDecs)
+          else if isVirtualVar shape st unboxedBoxes x then
+            if unboxedBoxes.contains x then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+            unless st.varPaths[p.fvarId]? == st.varPaths[x]? do return (false, retKind?, jpState, elidedIncs, elidedDecs)
+        | .erased => pure ()
+      match jpState[j]? with
+      | some (prevRd, prevPend) =>
+        if prevRd != rootDecd || !samePendingIncs prevPend pendingIncs then
+          return (false, retKind?, jpState, elidedIncs, elidedDecs)
+        return (true, retKind?, jpState, elidedIncs, elidedDecs)
+      | none =>
+        return (true, retKind?, jpState.insert j (rootDecd, pendingIncs), elidedIncs, elidedDecs)
+    | .cases cs =>
+      if st.knownUnshared.contains cs.discr then
+        match splitBoolCases cs, resetSrc[cs.discr]? with
+        | some (falseBr, trueBr), some orig =>
+          match isPureSlowResetArm orig cs.discr trueBr with
+          | some resetJp =>
+            if isPureFastResetArm resetJp orig cs.discr falseBr then
+              verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState falseBr rootDecd pendingIncs elidedIncs elidedDecs retKind?
+            else
+              fail
+          | none => fail
+        | _, _ => fail
+      else if st.knownUnsharedParams.contains cs.discr then
+        match splitBoolCases cs with
+        | some (falseBr, trueBr) =>
+          match extractSlowReuseCtor? trueBr with
+          | some (reuseJp, info) =>
+            let pathOk := match st.isSharedPath[cs.discr]? with
+              | some π => st.pathCtor[π]? == some info
+              | none => false
+            if !pathOk then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+            let fastOk := match findFastReuseTok? reuseJp falseBr with
+              | some tok =>
+                st.varPaths[tok]? == st.isSharedPath[cs.discr]? &&
+                isPureFastReuseArm reuseJp tok falseBr
+              | none => false
+            if !fastOk then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+            verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState falseBr rootDecd pendingIncs elidedIncs elidedDecs retKind?
+          | none => fail
+        | none => fail
+      else
+        if isVirtualVar shape st unboxedBoxes cs.discr then
+          return (false, retKind?, jpState, elidedIncs, elidedDecs)
+        let mut rk := retKind?
+        let mut jps := jpState
+        let mut eInc := elidedIncs
+        let mut eDec := elidedDecs
+        for alt in cs.alts do
+          let (okAlt, rk', jps', eInc', eDec') ←
+            verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jps alt.getCode rootDecd pendingIncs eInc eDec rk
+          if !okAlt then return (false, rk', jps', eInc', eDec')
+          rk := rk'; jps := jps'; eInc := eInc'; eDec := eDec'
+        return (true, rk, jps, eInc, eDec)
+    | .oset x i y k =>
+      if unboxedBoxes.contains x then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+      match st.varPaths[x]? with
+      | some π =>
+        if rootDecd || hasPendingAncestorInc pendingIncs π then
+          return (false, retKind?, jpState, elidedIncs, elidedDecs)
+        match shape.subShape? π with
+        | some (.objCtor _ fields) =>
+          let some childShape := fields[i]? | return (false, retKind?, jpState, elidedIncs, elidedDecs)
+          let valOk := match childShape with
+            | .objCtor .. | .scalarCtor _ =>
+              match y with
+              | .fvar yv => st.varPaths[yv]? == some (π.push i)
+              | .erased => false
+            | .boxedScalar ty =>
+              match y with
+              | .fvar yv =>
+                unboxedBoxes.contains yv ||
+                (match st.varPaths[yv]? >>= shape.subShape? with
+                 | some (.boxedScalar yty) => yty == ty
+                 | _ => false)
+              | .erased => false
+            | .obj => argNoVirtual shape st unboxedBoxes y
+          if !valOk then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+          verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs elidedIncs elidedDecs retKind?
+        | some .obj =>
+          if !argNoVirtual shape st unboxedBoxes y then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+          verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs elidedIncs elidedDecs retKind?
+        | _ => fail
+      | none =>
+        if !argNoVirtual shape st unboxedBoxes y then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+        verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs elidedIncs elidedDecs retKind?
+    | .uset x _ y k | .sset x _ _ y _ k =>
+      if isVirtualVar shape st unboxedBoxes y || unboxedBoxes.contains x then
+        return (false, retKind?, jpState, elidedIncs, elidedDecs)
+      match st.varPaths[x]? with
+      | some π =>
+        match shape.subShape? π with
+        | some (.scalarCtor _) =>
+          if rootDecd || hasPendingAncestorInc pendingIncs π then
+            return (false, retKind?, jpState, elidedIncs, elidedDecs)
+          verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs elidedIncs elidedDecs retKind?
+        | some .obj => verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs elidedIncs elidedDecs retKind?
+        | _ => fail
+      | none => verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs elidedIncs elidedDecs retKind?
+    | .setTag x _ k =>
+      if isVirtualVar shape st unboxedBoxes x then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+      verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs elidedIncs elidedDecs retKind?
+    | .inc x n _ _ k =>
+      if unboxedBoxes.contains x then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+      match st.varPaths[x]? with
+      | some π =>
+        match shape.subShape? π with
+        | some (.objCtor ..) =>
+          if n != 1 || π.isEmpty || rootDecd then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+          let cur := pendingIncs.getD π 0
+          let pendingIncs' := pendingIncs.insert π (cur + 1)
+          verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs' (elidedIncs.insert x) elidedDecs retKind?
+        | some .obj =>
+          verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs elidedIncs elidedDecs retKind?
+        | _ => fail
+      | none =>
+        verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs elidedIncs elidedDecs retKind?
+    | .del x k =>
+      if isVirtualVar shape st unboxedBoxes x then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+      verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs elidedIncs elidedDecs retKind?
+    | .dec x n _ _ _ k =>
+      if unboxedBoxes.contains x then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+      match st.varPaths[x]? with
+      | some π =>
+        match shape.subShape? π with
+        | some (.boxedScalar _) =>
+          if n != 1 then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+          verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs elidedIncs elidedDecs retKind?
+        | some (.scalarCtor _) =>
+          if n != 1 || π != #[] || rootDecd || !pendingIncs.isEmpty then
+            return (false, retKind?, jpState, elidedIncs, elidedDecs)
+          verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k true pendingIncs elidedIncs elidedDecs retKind?
+        | some (.objCtor ..) =>
+          if n != 1 then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+          if π.isEmpty then
+            if rootDecd || !pendingIncs.isEmpty then
+              return (false, retKind?, jpState, elidedIncs, elidedDecs)
+            verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k true pendingIncs elidedIncs elidedDecs retKind?
+          else
+            let cur := pendingIncs.getD π 0
+            if cur == 0 || rootDecd then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+            let pendingIncs' := if cur == 1 then pendingIncs.erase π else pendingIncs.insert π (cur - 1)
+            verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs' elidedIncs (elidedDecs.insert x) retKind?
+        | some .obj => verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs elidedIncs elidedDecs retKind?
+        | none => fail
+      | none => verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames resetSrc jpState k rootDecd pendingIncs elidedIncs elidedDecs retKind?
+    | .return r =>
+      if unboxedBoxes.contains r || !pendingIncs.isEmpty then
+        return (false, retKind?, jpState, elidedIncs, elidedDecs)
+      match st.varPaths[r]? with
+      | some π =>
+        if π == #[] && !rootDecd then
+          match mergeRet retKind? true with
+          | some rk => return (true, rk, jpState, elidedIncs, elidedDecs)
+          | none => fail
+        else
+          match shape.subShape? π with
+          | some .obj =>
+            if !rootDecd then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+            match mergeRet retKind? false with
+            | some rk => return (true, rk, jpState, elidedIncs, elidedDecs)
+            | none => fail
+          | _ => fail
+      | none =>
+        if !rootDecd then return (false, retKind?, jpState, elidedIncs, elidedDecs)
+        match mergeRet retKind? false with
+        | some rk => return (true, rk, jpState, elidedIncs, elidedDecs)
+        | none => fail
+    | .unreach _ => return (true, retKind?, jpState, elidedIncs, elidedDecs)
+
+  /-- Strict fast-path soundness verification of `shape` on `code`.
+      Returns `some (returnsAcc, elidedIncs, elidedDecs)` on success. -/
+  verifyFastPath (decl : Decl .impure) (accIdx : Nat) (shape : LoopAccShape) (st : LoopDiscState)
+      (unboxedBoxes : Std.HashMap FVarId FVarId) (code : Code .impure) :
+      CompilerM (Option (Bool × FVarIdSet × FVarIdSet)) := do
+    let sccNames : NameSet := ({} : NameSet).insert decl.name
+    let (ok, retKind?, _, elidedIncs, elidedDecs) ←
+      verifyFastPathGo decl accIdx shape st unboxedBoxes sccNames {} {} code false {} {} {} none
+    if !ok then return none
+    let some returnsAcc := retKind? | return none
+    return some (returnsAcc, elidedIncs, elidedDecs)
+
+  isReadOnlyBorrowInLoop (decl : Decl .impure) (st : LoopDiscState) (pIdx : Nat) (pFVar : FVarId)
+      (c : Code .impure) : Bool :=
+    match c with
+    | .let ld k =>
+      if let .fap fn args := ld.value then
+        if fn == decl.name then
+          match k with
+          | .return r =>
+            if r == ld.fvarId && args.size == decl.params.size then
+              Id.run do
+                let mut ok := true
+                for h : i in 0...args.size do
+                  if i == pIdx then
+                    unless args[i] == .fvar pFVar do ok := false
+                  else
+                    if args[i] == .fvar pFVar then ok := false
+                return ok
+            else false
+          | _ => false
+        else
+          !args.any (· == .fvar pFVar) && isReadOnlyBorrowInLoop decl st pIdx pFVar k
+      else
+        let rhsOk := match ld.value with
+          | .oproj _ _ | .uproj _ _ | .sproj _ _ _ | .lit _ | .erased => true
+          | .reset _ y | .isShared y | .box _ y | .unbox y => y != pFVar
+          | .ctor _ args | .pap _ args => !args.any (· == .fvar pFVar)
+          | .fvar f args | .reuse f _ _ args => f != pFVar && !args.any (· == .fvar pFVar)
+          | .fap _ _ => true -- handled above
+        rhsOk && isReadOnlyBorrowInLoop decl st pIdx pFVar k
+    | .jp jd k =>
+      !jd.params.any (·.fvarId == pFVar) &&
+      isReadOnlyBorrowInLoop decl st pIdx pFVar jd.value &&
+      isReadOnlyBorrowInLoop decl st pIdx pFVar k
+    | .jmp _ args => !args.any (· == .fvar pFVar)
+    | .cases cs =>
+      if st.isSharedPath.contains cs.discr then
+        match splitBoolCases cs with
+        | some (falseBr, _) => isReadOnlyBorrowInLoop decl st pIdx pFVar falseBr
+        | none => false
+      else
+        cs.alts.all fun alt => isReadOnlyBorrowInLoop decl st pIdx pFVar alt.getCode
+    | .oset x _ y k => x != pFVar && y != .fvar pFVar && isReadOnlyBorrowInLoop decl st pIdx pFVar k
+    | .uset x _ y k | .sset x _ _ y _ k =>
+      x != pFVar && y != pFVar && isReadOnlyBorrowInLoop decl st pIdx pFVar k
+    | .setTag x _ k | .inc x _ _ _ k | .dec x _ _ _ _ k | .del x k =>
+      x != pFVar && isReadOnlyBorrowInLoop decl st pIdx pFVar k
+    | .return r => r != pFVar
+    | .unreach _ => true
+
+  tryParam (env : Environment) (decl : Decl .impure) (code : Code .impure) (accIdx : Nat)
+      (accParam : FVarId) : CompilerM (Option LoopAccPlan) := do
+    let initSt : LoopDiscState := { varPaths := ({} : Std.HashMap FVarId (Array Nat)).insert accParam #[] }
+    let st := discover code initSt
+    if st.conflict || st.knownUnshared.isEmpty then
+      return none
+    let mut badScalars := st.badScalarPaths
+    let mut finalShape? : Option LoopAccShape := none
+    let mut finalBoxes : Std.HashMap FVarId FVarId := {}
+    for _ in 0...8 do
+      let some sh := buildShape env st badScalars #[] | return none
+      let (tb, bp1) := collectBoxUses sh st code {} badScalars
+      let bp2 := pruneEscapingBoxes sh st code tb bp1
+      if bp2.size == badScalars.size then
+        finalShape? := some sh
+        let mut ub : Std.HashMap FVarId FVarId := {}
+        for (bx, _) in tb do
+          if let some (_, val) := st.boxDefs[bx]? then
+            ub := ub.insert bx val
+        finalBoxes := ub
+        break
+      else
+        badScalars := bp2
+    let some shape := finalShape? | return none
+    let leaves := shape.flatten
+    if leaves.size == 0 || leaves.size > maxLoopAccLeaves || shape.stackWords > maxStackCtorWords then
+      return none
+    -- Keep only virtual nodes (`.objCtor`, `.scalarCtor`, `.boxedScalar`) in `varPaths`;
+    -- `.obj` leaves are ordinary `lean_object*` C variables once projected from their parent.
+    let mut filtVarPaths : Std.HashMap FVarId (Array Nat) := {}
+    for (fv, π) in st.varPaths do
+      match shape.subShape? π with
+      | some (.objCtor ..) | some (.scalarCtor _) | some (.boxedScalar _) =>
+        filtVarPaths := filtVarPaths.insert fv π
+      | _ => pure ()
+    let st := { st with varPaths := filtVarPaths }
+    let some (returnsAcc, elidedIncs, elidedDecs) ← verifyFastPath decl accIdx shape st finalBoxes code | return none
+    let mut roBorrows : Array Nat := #[]
+    for h : j in 0...decl.params.size do
+      if j != accIdx then
+        let q := decl.params[j]
+        if q.borrow && q.type.isObj && isReadOnlyBorrowInLoop decl st j q.fvarId code then
+          roBorrows := roBorrows.push j
+    return some {
+      accIdx
+      accParam
+      shape
+      leaves
+      returnsAcc
+      varPaths := st.varPaths
+      knownUnshared := st.knownUnshared
+      knownUnsharedParams := st.knownUnsharedParams
+      unboxedBoxes := finalBoxes
+      readOnlyBorrowParams := roBorrows
+      elidedIncs
+      elidedDecs
+    }
+
+/-- Match a fresh local constructor/box tree at `v` against `shape` at `path` whose bindings are
+    each used exactly once (`uses[v] == 1`) and unclaimed, returning elided `(nodePaths, boxVals)`. -/
+partial def tryMatchFreshInit (shape : LoopAccShape) (defs : Std.HashMap FVarId (LetValue .impure))
+    (uses : Std.HashMap FVarId Nat) (claimed : FVarIdSet) (path : Array Nat) (v : FVarId)
+    (acc : Std.HashMap FVarId (Array Nat) × Std.HashMap FVarId FVarId) :
+    Option (Std.HashMap FVarId (Array Nat) × Std.HashMap FVarId FVarId) := do
+  if claimed.contains v || acc.1.contains v || acc.2.contains v then none
+  if uses.getD v 0 != 1 then none
+  let sub ← shape.subShape? path
+  match sub with
+  | .scalarCtor info =>
+    match defs[v]? with
+    | some (.ctor ci args) =>
+      if ci == info && args.isEmpty then some (acc.1.insert v path, acc.2) else none
+    | _ => none
+  | .boxedScalar ty =>
+    match defs[v]? with
+    | some (.box bty val) =>
+      if bty == ty then some (acc.1, acc.2.insert v val) else none
+    | _ => none
+  | .objCtor info fields =>
+    match defs[v]? with
+    | some (.ctor ci args) =>
+      if ci == info && args.size == fields.size then
+        let mut cur := (acc.1.insert v path, acc.2)
+        for h : i in 0...args.size do
+          match fields[i]! with
+          | .obj => pure ()
+          | _ =>
+            match args[i] with
+            | .fvar ch =>
+              let next ← tryMatchFreshInit shape defs uses claimed (path.push i) ch cur
+              cur := next
+            | .erased => none
+        some cur
+      else none
+    | _ => none
+  | .obj => some acc
+
+/-- Analyze a caller declaration `decl` for calls to same-module `LoopAccPlan` `___sroa` helpers
+    whose result never escapes (when `plan.returnsAcc`) and whose initializer can optionally be
+    elided directly into the caller's stack SROA struct. -/
+partial def analyzeCallerSroaCalls (localPlans : Std.HashMap Name LoopAccPlan) (decl : Decl .impure) :
+    CompilerM (Array CallerSroaCall) := do
+  if localPlans.isEmpty || isBoxedName decl.name then return #[]
+  let .code code := decl.value | return #[]
+  -- Collect all local let definitions (ctor, box, sset/uset) and simple use counts.
+  let (defs, uses) := scanDefsAndUses code ({}, {})
+  let mut out : Array CallerSroaCall := #[]
+  let mut claimedInit : FVarIdSet := {}
+  let calls := collectCalls code #[]
+  for (callId, calleeName, args) in calls do
+    let some plan := localPlans[calleeName]? | continue
+    let some initArg := args[plan.accIdx]? | continue
+    -- Verify the call result `callId` never escapes when `plan.returnsAcc == true`.
+    let resPaths? : Option (Std.HashMap FVarId (Array Nat)) :=
+      if !plan.returnsAcc then
+        some {}
+      else
+        verifyNonEscapingResult plan.shape callId code
+    let some resPaths := resPaths? | continue
+    -- Check if `initArg` is a fresh local ctor/box tree used ONLY by this call.
+    let (elidedNodes, elidedBoxes) :=
+      match initArg with
+      | .fvar initVar =>
+        match tryMatchFreshInit plan.shape defs uses claimedInit #[] initVar ({}, {}) with
+        | some (nodes, boxes) => (nodes, boxes)
+        | none => ({}, {})
+      | .erased => ({}, {})
+    for (v, _) in elidedNodes do
+      claimedInit := claimedInit.insert v
+    for (v, _) in elidedBoxes do
+      claimedInit := claimedInit.insert v
+    out := out.push {
+      callLetId := callId
+      calleeName
+      plan
+      initArg
+      elidedInitNodes := elidedNodes
+      elidedInitBoxes := elidedBoxes
+      resPaths
+    }
+  return out
+where
+  collectCalls (c : Code .impure) (acc : Array (FVarId × Name × Array (Arg .impure))) :
+      Array (FVarId × Name × Array (Arg .impure)) :=
+    match c with
+    | .let ld k =>
+      let acc := match ld.value with
+        | .fap fn args =>
+          if fn != decl.name && localPlans.contains fn then acc.push (ld.fvarId, fn, args) else acc
+        | _ => acc
+      collectCalls k acc
+    | .jp jd k => collectCalls k (collectCalls jd.value acc)
+    | .cases cs => cs.alts.foldl (init := acc) fun a alt => collectCalls alt.getCode a
+    | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. | .setTag (k := k) ..
+    | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. => collectCalls k acc
+    | .return .. | .jmp .. | .unreach .. => acc
+
+  bumpUse (m : Std.HashMap FVarId Nat) (x : FVarId) : Std.HashMap FVarId Nat :=
+    m.insert x (m.getD x 0 + 1)
+
+  bumpArgUse (m : Std.HashMap FVarId Nat) (a : Arg .impure) : Std.HashMap FVarId Nat :=
+    match a with | .fvar x => bumpUse m x | .erased => m
+
+  scanDefsAndUses (c : Code .impure)
+      (st : Std.HashMap FVarId (LetValue .impure) × Std.HashMap FVarId Nat) :
+      Std.HashMap FVarId (LetValue .impure) × Std.HashMap FVarId Nat :=
+    match c with
+    | .let ld k =>
+      let defs := st.1.insert ld.fvarId ld.value
+      let uses := match ld.value with
+        | .oproj _ y | .uproj _ y | .sproj _ _ y | .reset _ y | .isShared y | .box _ y | .unbox y =>
+          bumpUse st.2 y
+        | .ctor _ args | .fap _ args | .pap _ args => args.foldl bumpArgUse st.2
+        | .fvar f args | .reuse f _ _ args => args.foldl bumpArgUse (bumpUse st.2 f)
+        | .lit _ | .erased => st.2
+      scanDefsAndUses k (defs, uses)
+    | .jp jd k => scanDefsAndUses k (scanDefsAndUses jd.value st)
+    | .jmp _ args => (st.1, args.foldl bumpArgUse st.2)
+    | .cases cs =>
+      let uses := bumpUse st.2 cs.discr
+      cs.alts.foldl (init := (st.1, uses)) fun acc alt => scanDefsAndUses alt.getCode acc
+    | .oset x _ y k => scanDefsAndUses k (st.1, bumpArgUse (bumpUse st.2 x) y)
+    | .uset _ _ y k | .sset _ _ _ y _ k =>
+      -- Note: `sset`/`uset` on a `scalarCtor` target is initializing it, not an escaping use!
+      scanDefsAndUses k (st.1, bumpUse st.2 y)
+    | .setTag x _ k | .inc x _ _ _ k | .dec x _ _ _ _ k | .del x k =>
+      scanDefsAndUses k (st.1, bumpUse st.2 x)
+    | .return x => (st.1, bumpUse st.2 x)
+    | .unreach _ => st
+
+  isVirt (shape : LoopAccShape) (m : Std.HashMap FVarId (Array Nat)) (x : FVarId) : Bool :=
+    match m[x]? with
+    | some π => !(shape.subShape? π matches some .obj)
+    | none => false
+
+  argNoVirt (shape : LoopAccShape) (m : Std.HashMap FVarId (Array Nat)) (a : Arg .impure) : Bool :=
+    match a with | .fvar x => !isVirt shape m x | .erased => true
+
+  checkRes (resId : FVarId) (shape : LoopAccShape) (c : Code .impure) (m : Std.HashMap FVarId (Array Nat)) :
+      Bool × Std.HashMap FVarId (Array Nat) :=
+    match c with
+    | .let ld k =>
+      if ld.fvarId == resId then
+        checkRes resId shape k m
+      else
+        let (ok, m') := match ld.value with
+          | .oproj i x =>
+            match m[x]? with
+            | some π =>
+              match shape.subShape? π with
+              | some (.objCtor info _) =>
+                if i < info.size then
+                  let childPath := π.push i
+                  let m' := match shape.subShape? childPath with
+                    | some .obj => m
+                    | _ => m.insert ld.fvarId childPath
+                  (true, m')
+                else (false, m)
+              | some .obj => (true, m)
+              | _ => (false, m)
+            | none => (true, m)
+          | .sproj _ _ x | .uproj _ x =>
+            match m[x]? with
+            | some π =>
+              match shape.subShape? π with
+              | some (.scalarCtor _) | some .obj => (true, m)
+              | _ => (false, m)
+            | none => (true, m)
+          | .unbox x =>
+            match m[x]? with
+            | some π =>
+              match shape.subShape? π with
+              | some (.boxedScalar ty) => (ld.type == ty, m)
+              | some .obj => (true, m)
+              | _ => (false, m)
+            | none => (true, m)
+          | .reset _ x | .isShared x | .box _ x => (!isVirt shape m x, m)
+          | .ctor _ args | .fap _ args | .pap _ args => (args.all (argNoVirt shape m), m)
+          | .fvar f args | .reuse f _ _ args => (!isVirt shape m f && args.all (argNoVirt shape m), m)
+          | .lit _ | .erased => (true, m)
+        if !ok then (false, m') else checkRes resId shape k m'
+    | .jp jd k =>
+      if codeJumpsTo jd.fvarId jd.value then
+        let (okK, m1) := checkRes resId shape k m
+        if !okK then (false, m1)
+        else
+          let usedInLoop := m1.fold (init := false) fun acc v π =>
+            acc || (!(shape.subShape? π matches some .obj) && codeUsesVarFree v jd.value)
+          if usedInLoop then (false, m1) else checkRes resId shape jd.value m1
+      else
+        let (okK, m1) := checkRes resId shape k m
+        if !okK then (false, m1) else checkRes resId shape jd.value m1
+    | .jmp _ args => (args.all (argNoVirt shape m), m)
+    | .cases cs =>
+      if isVirt shape m cs.discr then (false, m)
+      else
+        cs.alts.foldl (init := (true, m)) fun (ok, accM) alt =>
+          if !ok then (false, accM) else checkRes resId shape alt.getCode accM
+    | .oset x _ y k =>
+      if isVirt shape m x || !argNoVirt shape m y then (false, m)
+      else checkRes resId shape k m
+    | .uset x _ y k | .sset x _ _ y _ k =>
+      if isVirt shape m x || isVirt shape m y then (false, m)
+      else checkRes resId shape k m
+    | .setTag x _ k | .del x k =>
+      if isVirt shape m x then (false, m) else checkRes resId shape k m
+    | .inc x n _ _ k =>
+      if n != 1 && isVirt shape m x then (false, m)
+      else checkRes resId shape k m
+    | .dec x n _ _ _ k =>
+      if n != 1 && isVirt shape m x then (false, m)
+      else checkRes resId shape k m
+    | .return r => (!isVirt shape m r, m)
+    | .unreach _ => (true, m)
+
+  verifyNonEscapingResult (shape : LoopAccShape) (resId : FVarId) (code : Code .impure) :
+      Option (Std.HashMap FVarId (Array Nat)) :=
+    let initMap : Std.HashMap FVarId (Array Nat) := ({} : Std.HashMap FVarId (Array Nat)).insert resId #[]
+    let (ok, map) := checkRes resId shape code initMap
+    if ok then some map else none
+
+/-- Find fixed-layout `ctor` allocations in `decl` (including `objs > 0`, e.g. `Std.Legacy.Range`)
+    that are passed exclusively to `readOnlyBorrowParams` of active `CallerSroaCall`s, never escape,
+    and are dropped via `dec x 1` / `del x` before `return` (safe for `LEAN_STACK_CTOR`). -/
+partial def collectReadOnlyLoopBorrowCtors (sroaCalls : Array CallerSroaCall)
+    (existingStackLocals : FVarIdSet) (decl : Decl .impure) :
+    CompilerM (Std.HashMap FVarId CtorInfo) := do
+  if sroaCalls.isEmpty || isBoxedName decl.name then return {}
+  let .code code := decl.value | return {}
+  -- Collect `(callId -> readOnlyBorrowParams)` map
+  let mut roCallMap : Std.HashMap FVarId (Array Nat) := {}
+  for sc in sroaCalls do
+    if !sc.plan.readOnlyBorrowParams.isEmpty then
+      roCallMap := roCallMap.insert sc.callLetId sc.plan.readOnlyBorrowParams
+  if roCallMap.isEmpty then return {}
+  -- Candidate ctors: fresh fixed-layout ctors NOT already stack-local, used in at least one roBorrow arg.
+  let mut cands : Std.HashMap FVarId CtorInfo := {}
+  let mut ordered : Array (FVarId × CtorInfo) := #[]
+  let rec collectCands (c : Code .impure) (acc : Array (FVarId × CtorInfo) × Std.HashMap FVarId CtorInfo) :
+      Array (FVarId × CtorInfo) × Std.HashMap FVarId CtorInfo :=
+    match c with
+    | .let ld k =>
+      let acc := match ld.value with
+        | .ctor info _ =>
+          if !existingStackLocals.contains ld.fvarId && isFixedLayoutStackCtor info then
+            (acc.1.push (ld.fvarId, info), acc.2.insert ld.fvarId info)
+          else acc
+        | _ => acc
+      collectCands k acc
+    | .jp jd k => collectCands k (collectCands jd.value acc)
+    | .cases cs => cs.alts.foldl (init := acc) fun a alt => collectCands alt.getCode a
+    | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. | .setTag (k := k) ..
+    | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. => collectCands k acc
+    | .return .. | .jmp .. | .unreach .. => acc
+  let (ord, cmap) := collectCands code (#[], {})
+  ordered := ord; cands := cmap
+  if ordered.isEmpty then return {}
+  let mut roUsed : FVarIdSet := {}
+  let rec prune (c : Code .impure) (m : Std.HashMap FVarId CtorInfo) (used : FVarIdSet) :
+      Std.HashMap FVarId CtorInfo × FVarIdSet :=
+    let killArg (mm : Std.HashMap FVarId CtorInfo) (a : Arg .impure) :=
+      match a with | .fvar x => mm.erase x | .erased => mm
+    match c with
+    | .let ld k =>
+      let (m', used') := match ld.value with
+        | .fap _ args =>
+          match roCallMap[ld.fvarId]? with
+          | some roIdxs =>
+            Id.run do
+              let mut mm := m
+              let mut uu := used
+              for h : i in 0...args.size do
+                if let .fvar x := args[i] then
+                  if mm.contains x then
+                    if roIdxs.contains i then
+                      uu := uu.insert x
+                    else
+                      mm := mm.erase x
+              return (mm, uu)
+          | none => (args.foldl killArg m, used)
+        | .oproj _ _ | .uproj _ _ | .sproj _ _ _ | .lit _ | .erased => (m, used)
+        | .ctor _ args | .pap _ args => (args.foldl killArg m, used)
+        | .fvar f args | .reuse f _ _ args => (args.foldl killArg (m.erase f), used)
+        | .reset _ v | .isShared v | .box _ v | .unbox v => (m.erase v, used)
+      prune k m' used'
+    | .jp jd k =>
+      let (m1, u1) := prune jd.value m used
+      prune k m1 u1
+    | .jmp _ args => (args.foldl killArg m, used)
+    | .cases cs =>
+      cs.alts.foldl (init := (m, used)) fun (mm, uu) alt => prune alt.getCode mm uu
+    | .oset _ _ y k => prune k (killArg m y) used
+    | .uset _ _ y k | .sset _ _ _ y _ k => prune k (m.erase y) used
+    | .setTag _ _ k | .del _ k => prune k m used
+    | .inc x _ _ _ k => prune k (m.erase x) used
+    | .dec x n _ _ _ k => prune k (if n == 1 then m else m.erase x) used
+    | .return r => (m.erase r, used)
+    | .unreach _ => (m, used)
+  let (pruned, usedSet) := prune code cands {}
+  roUsed := usedSet
+  let mut out : Std.HashMap FVarId CtorInfo := {}
+  let mut usedWords : Nat := 0
+  for (x, info) in ordered do
+    if pruned.contains x && roUsed.contains x && checkLifecycleAllowObjDec x code then
+      let w := ctorStackWords info
+      if usedWords + w <= maxStackFrameWords then
+        out := out.insert x info
+        usedWords := usedWords + w
+  return out
+where
+  letMentionsVar (x : FVarId) (v : LetValue .impure) : Bool :=
+    match v with
+    | .oproj _ y | .uproj _ y | .sproj _ _ y | .reset _ y | .box _ y | .unbox y | .isShared y => y == x
+    | .ctor _ args | .fap _ args | .pap _ args => args.any (· == .fvar x)
+    | .fvar f args | .reuse f _ _ args => f == x || args.any (· == .fvar x)
+    | .lit _ | .erased => false
+
+  checkLifecycleAllowObjDecGo (x : FVarId) (jpLive : Std.HashMap FVarId Bool) (live : Bool)
+      (cur : Code .impure) : Bool :=
+    match cur with
+    | .let ld k =>
+      if ld.fvarId == x then
+        match ld.value with
+        | .ctor _ _ => !live && !letMentionsVar x ld.value && checkLifecycleAllowObjDecGo x jpLive true k
+        | _ => false
+      else
+        (!letMentionsVar x ld.value || live) && checkLifecycleAllowObjDecGo x jpLive live k
+    | .jp jd k =>
+      if jd.params.any (·.fvarId == x) || jpLive.contains jd.fvarId then false
+      else
+        let isLoop := codeJumpsTo jd.fvarId jd.value
+        let entryLive := codeUsesVarFree x jd.value
+        if isLoop && entryLive then false
+        else
+          let jpLiveBody := if isLoop then jpLive.insert jd.fvarId entryLive else jpLive
+          checkLifecycleAllowObjDecGo x jpLiveBody entryLive jd.value &&
+          checkLifecycleAllowObjDecGo x (jpLive.insert jd.fvarId entryLive) live k
+    | .jmp j args =>
+      !args.any (· == .fvar x) && (jpLive[j]? == some live)
+    | .cases cs =>
+      (cs.discr != x || live) && cs.alts.all fun alt => checkLifecycleAllowObjDecGo x jpLive live alt.getCode
+    | .return r => !live && r != x
+    | .unreach _ => true
+    | .oset t _ y k => (t != x || live) && y != .fvar x && checkLifecycleAllowObjDecGo x jpLive live k
+    | .uset t _ y k | .sset t _ _ y _ k => (t != x || live) && y != x && checkLifecycleAllowObjDecGo x jpLive live k
+    | .setTag t _ k => (t != x || live) && checkLifecycleAllowObjDecGo x jpLive live k
+    | .inc t _ _ _ k => t != x && checkLifecycleAllowObjDecGo x jpLive live k
+    | .dec t n _ _ _ k =>
+      if t == x then live && n == 1 && checkLifecycleAllowObjDecGo x jpLive false k
+      else checkLifecycleAllowObjDecGo x jpLive live k
+    | .del t k =>
+      if t == x then live && checkLifecycleAllowObjDecGo x jpLive false k
+      else checkLifecycleAllowObjDecGo x jpLive live k
+
+  /-- Same lexical lifecycle check as `checkCandidateLifecycle`, allowing `dec x 1` for `objs > 0`
+      since `EmitC.emitDec` releases every child slot `0...info.size` cleanly via `lean_dec`. -/
+  checkLifecycleAllowObjDec (x : FVarId) (c : Code .impure) : Bool :=
+    checkLifecycleAllowObjDecGo x {} false c
+
+/-- Analyze looping join points (`jp j` with back-edge `jmp j`) inside `decl` whose owned
+    accumulator parameter `ps[accIdx]` is a non-escaping `LoopAccShape` (`scalarCtor` or `objCtor`
+    of `boxedScalar`/`obj`), initialized from fresh local constructors at entry jumps. -/
+partial def analyzeJpLoopAcc (decl : Decl .impure) : CompilerM (Option JpLoopAccPlan) := do
+  let opts ← getOptions
+  let env ← getEnv
+  if !compiler.stackAlloc.get opts then return none
+  if isBoxedName decl.name || Uniqueness.compiler.unique.debug.get opts ||
+      Uniqueness.isFailedDecl env decl.name then
+    return none
+  let .code code := decl.value | return none
+  -- Look for a top-level looping `jp jd k` where `jd` is not shadowed and has back-edges.
+  let some (jd, entryCode) := findLoopJp? code | return none
+  let entryJumps := collectJumpsTo jd.fvarId entryCode #[]
+  if entryJumps.isEmpty then return none
+  let (defs, uses) := scanEntryDefsAndUses jd.fvarId code ({}, {})
+  for h : accIdx in 0...jd.params.size do
+    let p := jd.params[accIdx]
+    if !p.borrow && p.type.isObj then
+      if let some plan ← tryJpParam env decl.name jd accIdx p.fvarId entryJumps defs uses then
+        return some plan
+  return none
+where
+  findLoopJp? (c : Code .impure) : Option (FunDecl .impure × Code .impure) :=
+    match c with
+    | .jp jd k =>
+      if codeJumpsTo jd.fvarId jd.value then
+        some (jd, k)
+      else
+        findLoopJp? k
+    | .let _ k | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. | .setTag (k := k) ..
+    | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. =>
+      findLoopJp? k
+    | _ => none
+
+  collectJumpsTo (target : FVarId) (c : Code .impure) (acc : Array (Array (Arg .impure))) :
+      Array (Array (Arg .impure)) :=
+    match c with
+    | .jmp j args => if j == target then acc.push args else acc
+    | .let _ k | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. | .setTag (k := k) ..
+    | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. => collectJumpsTo target k acc
+    | .jp jd k =>
+      if jd.fvarId == target then collectJumpsTo target k acc
+      else collectJumpsTo target k (collectJumpsTo target jd.value acc)
+    | .cases cs => cs.alts.foldl (init := acc) fun a alt => collectJumpsTo target alt.getCode a
+    | .return .. | .unreach .. => acc
+
+  bumpUse (m : Std.HashMap FVarId Nat) (x : FVarId) : Std.HashMap FVarId Nat :=
+    m.insert x (m.getD x 0 + 1)
+
+  bumpArgUse (m : Std.HashMap FVarId Nat) (a : Arg .impure) : Std.HashMap FVarId Nat :=
+    match a with | .fvar x => bumpUse m x | .erased => m
+
+  scanEntryDefsAndUses (skipJp : FVarId) (c : Code .impure)
+      (st : Std.HashMap FVarId (LetValue .impure) × Std.HashMap FVarId Nat) :
+      Std.HashMap FVarId (LetValue .impure) × Std.HashMap FVarId Nat :=
+    match c with
+    | .let ld k =>
+      let defs := st.1.insert ld.fvarId ld.value
+      let uses := match ld.value with
+        | .oproj _ y | .uproj _ y | .sproj _ _ y | .reset _ y | .isShared y | .box _ y | .unbox y =>
+          bumpUse st.2 y
+        | .ctor _ args | .fap _ args | .pap _ args => args.foldl bumpArgUse st.2
+        | .fvar f args | .reuse f _ _ args => args.foldl bumpArgUse (bumpUse st.2 f)
+        | .lit _ | .erased => st.2
+      scanEntryDefsAndUses skipJp k (defs, uses)
+    | .jp jd k =>
+      let st := if jd.fvarId == skipJp then st else scanEntryDefsAndUses skipJp jd.value st
+      scanEntryDefsAndUses skipJp k st
+    | .jmp _ args => (st.1, args.foldl bumpArgUse st.2)
+    | .cases cs =>
+      let uses := bumpUse st.2 cs.discr
+      cs.alts.foldl (init := (st.1, uses)) fun acc alt => scanEntryDefsAndUses skipJp alt.getCode acc
+    | .oset x _ y k => scanEntryDefsAndUses skipJp k (st.1, bumpArgUse (bumpUse st.2 x) y)
+    | .uset _ _ y k | .sset _ _ _ y _ k => scanEntryDefsAndUses skipJp k (st.1, bumpUse st.2 y)
+    | .setTag x _ k | .inc x _ _ _ k | .dec x _ _ _ _ k | .del x k =>
+      scanEntryDefsAndUses skipJp k (st.1, bumpUse st.2 x)
+    | .return x => (st.1, bumpUse st.2 x)
+    | .unreach _ => st
+
+  tryJpParam (env : Environment) (declName : Name) (jd : FunDecl .impure) (accIdx : Nat)
+      (accParam : FVarId) (entryJumps : Array (Array (Arg .impure)))
+      (defs : Std.HashMap FVarId (LetValue .impure)) (uses : Std.HashMap FVarId Nat) :
+      CompilerM (Option JpLoopAccPlan) := do
+    -- Synthesize a pseudo self-tail-recursive declaration from `jd` to reuse `analyzeLoopAcc`!
+    let synthName := declName ++ `_jp_sroa_probe
+    let synthBody := rewriteBackEdgeToTail synthName jd.fvarId jd.value
+    let synthDecl : Decl .impure := {
+      name := synthName
+      levelParams := []
+      type := jd.type
+      params := jd.params
+      value := .code synthBody
+      inlineAttr? := none
+    }
+    let some plan ← analyzeLoopAcc synthDecl | return none
+    if plan.accIdx != accIdx || plan.returnsAcc then return none
+    -- Verify EVERY entry jump passes a fresh local ctor/box tree matching `plan.shape`.
+    let mut elidedNodes : Std.HashMap FVarId (Array Nat) := {}
+    let mut elidedBoxes : Std.HashMap FVarId FVarId := {}
+    let mut claimed : FVarIdSet := {}
+    for args in entryJumps do
+      let some (.fvar initVar) := args[accIdx]? | return none
+      let some (nodes, boxes) :=
+        tryMatchFreshInit plan.shape defs uses claimed #[] initVar ({}, {})
+        | return none
+      for (v, π) in nodes do
+        claimed := claimed.insert v
+        elidedNodes := elidedNodes.insert v π
+      for (v, val) in boxes do
+        claimed := claimed.insert v
+        elidedBoxes := elidedBoxes.insert v val
+    return some {
+      jpId := jd.fvarId
+      accIdx
+      accParam
+      shape := plan.shape
+      leaves := plan.leaves
+      varPaths := plan.varPaths
+      knownUnshared := plan.knownUnshared
+      knownUnsharedParams := plan.knownUnsharedParams
+      unboxedBoxes := plan.unboxedBoxes
+      elidedInitNodes := elidedNodes
+      elidedInitBoxes := elidedBoxes
+      elidedIncs := plan.elidedIncs
+      elidedDecs := plan.elidedDecs
+    }
+
+  rewriteBackEdgeToTail (synthName : Name) (targetJp : FVarId) (c : Code .impure) : Code .impure :=
+    match c with
+    | .jmp j args =>
+      if j == targetJp then
+        let callId := FVarId.mk (`_sroa_jp_tail)
+        .let { fvarId := callId, binderName := `_sroa_jp_tail, type := ImpureType.object, value := .fap synthName args }
+          (.return callId)
+      else c
+    | .let ld k => .let ld (rewriteBackEdgeToTail synthName targetJp k)
+    | .jp jd k =>
+      if jd.fvarId == targetJp then c
+      else .jp (FunDecl.mk jd.fvarId jd.binderName jd.params jd.type (rewriteBackEdgeToTail synthName targetJp jd.value))
+               (rewriteBackEdgeToTail synthName targetJp k)
+    | .cases cs =>
+      .cases (Cases.mk cs.typeName cs.resultType cs.discr (cs.alts.map fun alt => alt.updateCode (rewriteBackEdgeToTail synthName targetJp alt.getCode)))
+    | .oset x i y k => .oset x i y (rewriteBackEdgeToTail synthName targetJp k)
+    | .uset x i y k => .uset x i y (rewriteBackEdgeToTail synthName targetJp k)
+    | .sset x i off y ty k => .sset x i off y ty (rewriteBackEdgeToTail synthName targetJp k)
+    | .setTag x cidx k => .setTag x cidx (rewriteBackEdgeToTail synthName targetJp k)
+    | .inc x n ch p k => .inc x n ch p (rewriteBackEdgeToTail synthName targetJp k)
+    | .dec x n ch p o k => .dec x n ch p o (rewriteBackEdgeToTail synthName targetJp k)
+    | .del x k => .del x (rewriteBackEdgeToTail synthName targetJp k)
+    | .return _ | .unreach _ => c
 
 end StackAlloc
 
