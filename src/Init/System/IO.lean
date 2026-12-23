@@ -247,6 +247,18 @@ opaque asTask (act : BaseIO α) (prio := Task.Priority.default) : BaseIO (Task �
   Task.pure <$> act
 
 /--
+Transfers unique ownership (`@*`) of `arg` into a separate `Task` running `act arg` with priority
+`prio`, without calling `lean_mark_mt` on uniquely owned parts of `arg` (`m_rc == 1`).
+
+Like `BaseIO.asTask`, the task is started eagerly and runs even if the last reference to the
+returned `Task` is dropped.
+-/
+@[unique_prim, extern "lean_io_as_task_unique"]
+opaque asTaskUnique (arg : @* α) (act : @* α → BaseIO β) (prio := Task.Priority.default) :
+    BaseIO (Task β) :=
+  Task.pure <$> act arg
+
+/--
 Creates a new task that waits for `t` to complete and then runs the `BaseIO` action `f` on its
 result. This new task has priority `prio`.
 
@@ -330,6 +342,14 @@ dropped.
 -/
 @[inline] def asTask (act : EIO ε α) (prio := Task.Priority.default) : BaseIO (Task (Except ε α)) :=
   act.toBaseIO.asTask prio
+
+/--
+Transfers unique ownership (`@*`) of `arg` into a separate `Task` running `act arg` with priority
+`prio`, without calling `lean_mark_mt` on uniquely owned parts of `arg` (`m_rc == 1`).
+-/
+@[inline] def asTaskUnique (arg : @* α) (act : @* α → EIO ε β)
+    (prio := Task.Priority.default) : BaseIO (Task (Except ε β)) :=
+  BaseIO.asTaskUnique arg (fun a => (act a).toBaseIO) prio
 
 /--
 Creates a new task that waits for `t` to complete and then runs the `IO` action `f` on its result.
@@ -450,6 +470,14 @@ dropped.
 -/
 @[inline] def asTask (act : IO α) (prio := Task.Priority.default) : BaseIO (Task (Except IO.Error α)) :=
   EIO.asTask act prio
+
+/--
+Transfers unique ownership (`@*`) of `arg` into a separate `Task` running `act arg` with priority
+`prio`, without calling `lean_mark_mt` on uniquely owned parts of `arg` (`m_rc == 1`).
+-/
+@[inline] def asTaskUnique (arg : @* α) (act : @* α → IO β)
+    (prio := Task.Priority.default) : BaseIO (Task (Except IO.Error β)) :=
+  EIO.asTaskUnique arg act prio
 
 /--
 Creates a new task that waits for `t` to complete and then runs the `IO` action `f` on its result.

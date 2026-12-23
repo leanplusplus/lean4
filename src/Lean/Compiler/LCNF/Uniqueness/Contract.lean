@@ -431,6 +431,8 @@ two calls.
 -/
 def hasUniqueResult (declName : Name) : CoreM Bool := do
   if compiler.unique.unsafeMerge.get (← getOptions) then return false
+  if declName == ``UniqueTask.take || declName == ``UniqueTask.spawn || declName == ``Task.spawnUnique then
+    return true
   let env ← getEnv
   if let some b := (cacheExt.getState env).uniqueResults.find? declName then return b
   let b ← match env.find? declName with

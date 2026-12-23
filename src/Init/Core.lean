@@ -691,6 +691,21 @@ protected def spawn {α : Type u} (fn : Unit → α) (prio := Priority.default) 
 
 set_option linter.unusedVariables.funArgs false in
 /--
+`spawnUnique arg fn : Task β` transfers unique ownership (`@*`) of `arg` to a new task that
+evaluates `fn arg : β` asynchronously without calling `lean_mark_mt` on uniquely owned parts of
+`arg` (`m_rc == 1`). The receiving task retains single-threaded exclusivity (`m_rc == 1`) on `arg`
+so in-place updates avoid copies and atomic reference-count traffic, while the `Task` wrapper
+itself remains thread-safe.
+
+`prio`, if provided, is the priority of the task.
+-/
+@[noinline, unique_prim, extern "lean_task_spawn_unique"]
+protected def spawnUnique {α : Type u} {β : Type v} (arg : @* α) (fn : @* α → β)
+    (prio := Priority.default) : Task β :=
+  ⟨fn arg⟩
+
+set_option linter.unusedVariables.funArgs false in
+/--
 `map f x` maps function `f` over the task `x`: that is, it constructs
 (and immediately launches) a new task which will wait for the value of `x` to
 be available and then calls `f` on the result.
@@ -722,6 +737,39 @@ protected def bind (x : Task α) (f : α → Task β) (prio := Priority.default)
   ⟨(f x.get).get⟩
 
 end Task
+
+/--
+`UniqueTask α` is a single-consumer asynchronous computation whose result can be claimed uniquely
+(`@*`) via `UniqueTask.take` without `lean_mark_mt` promotion on either entry or exit.
+-/
+structure UniqueTask (α : Type u) : Type u where
+  private mk ::
+  private toTask : Task α
+
+namespace UniqueTask
+
+set_option linter.unusedVariables.funArgs false in
+/--
+`UniqueTask.spawn arg fn : @* UniqueTask β` transfers unique ownership (`@*`) of `arg` to a new
+task running `fn arg : β` asynchronously without calling `lean_mark_mt` on uniquely owned parts of
+`arg` (on entry) or the result (on exit). Claim the result once via `UniqueTask.take` to keep
+single-threaded `m_rc == 1` exclusivity across task round-trips.
+-/
+@[noinline, unique_prim, extern "lean_unique_task_spawn"]
+protected opaque spawn {α : Type u} {β : Type v} (arg : @* α) (fn : @* α → β)
+    (prio := Task.Priority.default) : @* UniqueTask β :=
+  ⟨⟨fn arg⟩⟩
+
+/--
+Waits for `t` to finish and transfers exclusive ownership of its result back to the calling thread
+without calling `lean_mark_mt` on uniquely owned parts (`m_rc == 1`). Because `t` is consumed as
+`@* UniqueTask α`, `take` can be called at most once.
+-/
+@[noinline, unique_prim, extern "lean_unique_task_take"]
+protected opaque take {α : Type u} (t : @* UniqueTask α) : α :=
+  t.toTask.get
+
+end UniqueTask
 
 /--
 `NonScalar` is a type that is not a scalar value in our runtime.

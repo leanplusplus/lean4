@@ -150,6 +150,7 @@ info: [Array.emptyWithCapacity,
  Array.swap,
  Array.swapIfInBounds,
  Array.uset,
+ BaseIO.asTaskUnique,
  ByteArray.copySlice,
  ByteArray.emptyWithCapacity,
  ByteArray.markLinear,
@@ -158,13 +159,18 @@ info: [Array.emptyWithCapacity,
  ByteArray.set,
  ByteArray.set!,
  ByteArray.uset,
+ EIO.asTaskUnique,
+ IO.asTaskUnique,
  SecretBuffer.alloc,
  SecretBuffer.uset,
  SecretBuffer.wipe,
  String.append,
  String.markLinear,
  String.propagateMark,
- String.push]
+ String.push,
+ Task.spawnUnique,
+ UniqueTask.spawn,
+ UniqueTask.take]
 -/
 #guard_msgs in
 #eval show CoreM Unit from do

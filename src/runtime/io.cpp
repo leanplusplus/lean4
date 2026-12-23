@@ -1625,6 +1625,22 @@ extern "C" LEAN_EXPORT obj_res lean_io_as_task(obj_arg act, obj_arg prio) {
     return t;
 }
 
+extern "C" obj_res lean_task_spawn_unique_core(obj_arg arg, obj_arg fn, unsigned prio, bool keep_alive);
+
+/* {α β : Type} (act : @* α → BaseIO β) (arg : @* α) : β */
+static obj_res lean_io_as_task_unique_fn(obj_arg act, obj_arg arg) {
+    object_ref r(apply_2(act, arg, io_mk_world()));
+    return object_ref(r.raw(), true).steal();
+}
+
+/* asTaskUnique {α β : Type} (arg : @* α) (act : @* α → BaseIO β) (prio : Nat) : BaseIO (Task β) */
+extern "C" LEAN_EXPORT obj_res lean_io_as_task_unique(obj_arg arg, obj_arg act, obj_arg prio) {
+    object * c = lean_alloc_closure((void*)lean_io_as_task_unique_fn, 2, 1);
+    lean_closure_set(c, 0, act);
+    object * t = lean_task_spawn_unique_core(arg, c, lean_task_prio_of_nat(prio), /* keep_alive */ true);
+    return t;
+}
+
 /* {α β : Type} (f : α → BaseIO β) (a : α) : β */
 static obj_res lean_io_bind_task_fn(obj_arg f, obj_arg a) {
     object_ref r(apply_2(f, a, io_mk_world()));
