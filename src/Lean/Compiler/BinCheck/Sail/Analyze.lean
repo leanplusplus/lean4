@@ -66,6 +66,36 @@ def PtrOrigin.le : PtrOrigin → PtrOrigin → Bool
   | .globalPtr, .globalPtr => true
   | _, _ => false
 
+/-- Inductive state for a verified scalar stack-frame zeroing loop
+    (`movq %rsp, %rdi; xorl %eax, %eax; 1: movq %rax, (%rdi); addq $8, %rdi; cmpq %rcx, %rdi; jne 1b`).
+    Tracks that every stack byte in `[startOff, curOff + (if stepDone then 8 else 0))` has been
+    overwritten with `0#8`, where `ptrReg` currently holds `sp0 + curOff`. -/
+structure StackWipeState where
+  ptrReg    : X86Reg
+  startOff  : Int
+  stepDone  : Bool := false
+  cmpEndOff : Option Int := none
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+def StackWipeState.clearCmp (sw : StackWipeState) : StackWipeState :=
+  { sw with cmpEndOff := none }
+
+def StackWipeState.le : Option StackWipeState → Option StackWipeState → Bool
+  | _, none => true
+  | none, some _ => false
+  | some a, some b =>
+    a.ptrReg == b.ptrReg &&
+    a.startOff == b.startOff &&
+    a.stepDone == b.stepDone &&
+    (b.cmpEndOff.isNone || a.cmpEndOff == b.cmpEndOff)
+
+def StackWipeState.join : Option StackWipeState → Option StackWipeState → Option StackWipeState
+  | some a, some b =>
+    if a.ptrReg == b.ptrReg && a.startOff == b.startOff && a.stepDone == b.stepDone then
+      some { a with cmpEndOff := if a.cmpEndOff == b.cmpEndOff then a.cmpEndOff else none }
+    else none
+  | _, _ => none
+
 /-- Abstract state for a program point in the Sail x86-64 subset analyzer. -/
 structure AbsState where
   /-- Confidentiality of each architectural 64-bit register. -/
@@ -74,8 +104,10 @@ structure AbsState where
   regPtr         : X86Reg → PtrOrigin
   /-- Registers statically known to hold concrete `0#64` (soundly cleared on any non-zero write). -/
   regZero        : X86Reg → Bool
-  /-- Confidentiality of architectural `RFlags`. -/
+  /-- Confidentiality of full architectural `RFlags` (`cf`, `zf`, `sf`, `of_`). -/
   flagsTaint     : Taint
+  /-- Confidentiality of the carry flag `RFlags.cf` specifically (refined by `bt`/`clc`). -/
+  cfTaint        : Taint := .pub
   /-- Exact set of stack byte offsets (relative to entry `%rsp`) that may hold secret bytes.
       Byte-granular so narrow overwrites (e.g. `movb $0, 8(%rsp)`) clear only byte `8`. -/
   secStackBytes  : List Int
@@ -85,6 +117,12 @@ structure AbsState where
   wipedStackBytes : List Int := []
   /-- Tracked 64-bit public pointer origins spilled to stack offsets (relative to entry `%rsp`). -/
   stackPtrs       : List (Int × PtrOrigin) := []
+  /-- Tracked 64-bit public object-pointer slots `(objId, byteOff)` inside secret container structs
+      (e.g. `lean_ctor_object.m_objs[]` in `SecretLadder`). Loads from these slots yield public
+      pointers to secret child heap objects rather than secret scalars. -/
+  objPtrSlots     : List (Nat × Int) := []
+  /-- Inductive stack-frame zeroing loop progress, if active. -/
+  stackWipe       : Option StackWipeState := none
   /-- True iff every execution path reaching this PC has executed at least one verified `free` call. -/
   freeChecked     : Bool := false
 
@@ -94,6 +132,7 @@ def AbsState.eqv (a b : AbsState) : Bool :=
     a.regPtr r == b.regPtr r &&
     a.regZero r == b.regZero r) &&
   a.flagsTaint == b.flagsTaint &&
+  a.cfTaint == b.cfTaint &&
   a.secStackBytes.all (fun o => b.secStackBytes.contains o) &&
   b.secStackBytes.all (fun o => a.secStackBytes.contains o) &&
   a.wipedHeapBytes.all (fun p => b.wipedHeapBytes.contains p) &&
@@ -102,6 +141,9 @@ def AbsState.eqv (a b : AbsState) : Bool :=
   b.wipedStackBytes.all (fun o => a.wipedStackBytes.contains o) &&
   a.stackPtrs.all (fun (o, p1) => b.stackPtrs.any (fun (o2, p2) => o2 == o && p1 == p2)) &&
   b.stackPtrs.all (fun (o, p2) => a.stackPtrs.any (fun (o1, p1) => o1 == o && p1 == p2)) &&
+  a.objPtrSlots.all (fun p => b.objPtrSlots.contains p) &&
+  b.objPtrSlots.all (fun p => a.objPtrSlots.contains p) &&
+  a.stackWipe == b.stackWipe &&
   a.freeChecked == b.freeChecked
 
 /-- Partial order `a ⊑ b` ("`b` over-approximates `a`"). -/
@@ -111,10 +153,13 @@ def AbsState.le (a b : AbsState) : Bool :=
     PtrOrigin.le (a.regPtr r) (b.regPtr r) &&
     (!b.regZero r || a.regZero r)) &&
   Taint.le a.flagsTaint b.flagsTaint &&
+  Taint.le a.cfTaint b.cfTaint &&
   a.secStackBytes.all (fun o => b.secStackBytes.contains o) &&
   b.wipedHeapBytes.all (fun p => a.wipedHeapBytes.contains p) &&
   b.wipedStackBytes.all (fun o => a.wipedStackBytes.contains o) &&
   b.stackPtrs.all (fun (off, p2) => a.stackPtrs.any (fun (o1, p1) => o1 == off && PtrOrigin.le p1 p2)) &&
+  b.objPtrSlots.all (fun p => a.objPtrSlots.contains p) &&
+  StackWipeState.le a.stackWipe b.stackWipe &&
   (!b.freeChecked || a.freeChecked)
 
 def dedupList [BEq α] (xs : List α) : List α :=
@@ -130,6 +175,7 @@ def AbsState.join (a b : AbsState) : AbsState :=
       else .unknown
     regZero := fun r => a.regZero r && b.regZero r
     flagsTaint := Taint.join a.flagsTaint b.flagsTaint
+    cfTaint := Taint.join a.cfTaint b.cfTaint
     secStackBytes := dedupList (a.secStackBytes ++ b.secStackBytes)
     wipedHeapBytes := a.wipedHeapBytes.filter (fun p => b.wipedHeapBytes.contains p)
     wipedStackBytes := a.wipedStackBytes.filter (fun o => b.wipedStackBytes.contains o)
@@ -139,6 +185,8 @@ def AbsState.join (a b : AbsState) : AbsState :=
         let pj := PtrOrigin.join p1 p2
         if pj != .unknown then some (o, pj) else none
       | none => none)
+    objPtrSlots := a.objPtrSlots.filter (fun p => b.objPtrSlots.contains p)
+    stackWipe := StackWipeState.join a.stackWipe b.stackWipe
     freeChecked := a.freeChecked && b.freeChecked
   }
 
@@ -150,6 +198,9 @@ structure SailAuditConfig where
   pubRegs              : List X86Reg := []
   /-- Registers holding pointers to secret heap objects (indexed `0, 1, ...`). -/
   secretObjRegs        : List X86Reg := []
+  /-- Leading 64-bit object-pointer field counts for each entry in `secretObjRegs`
+      (`0` when omitted, e.g. pure-scalar `SecretFe`; `19` for `SecretLadder`). -/
+  secretObjPtrFields   : List Nat := []
   expectWipeBytes      : Nat := 0
   expectStackWipeBytes : Nat := 0
   /-- Target addresses corresponding to raw C `free` / `free@plt` (payload offset `+0`). -/
@@ -160,6 +211,8 @@ structure SailAuditConfig where
   allocTargets         : List (BitVec 64) := []
   /-- Target addresses corresponding to verified `@[secret]` callees in the same manifest (may borrow `.stackLocal` secret pointers). -/
   secretCalleeTargets  : List (BitVec 64) := []
+  /-- Target addresses corresponding to verified `@[secret]` callees returning a heap-object pointer (`%rax`). -/
+  secretObjRetTargets  : List (BitVec 64) := []
   /-- Target addresses corresponding to forbidden assert/panic functions. -/
   assertTargets        : List (BitVec 64) := []
   /-- Target addresses corresponding to compiler-outlined functions. -/
@@ -182,6 +235,9 @@ def SailAuditConfig.isAllocTarget (cfg : SailAuditConfig) (addr : BitVec 64) : B
 def SailAuditConfig.isSecretCalleeTarget (cfg : SailAuditConfig) (addr : BitVec 64) : Bool :=
   cfg.secretCalleeTargets.contains addr
 
+def SailAuditConfig.isSecretObjRetTarget (cfg : SailAuditConfig) (addr : BitVec 64) : Bool :=
+  cfg.secretObjRetTargets.contains addr
+
 def SailAuditConfig.isTailSecretCallee (cfg : SailAuditConfig) (addr : BitVec 64) : Bool :=
   cfg.isSecretCalleeTarget addr && addr != cfg.entryPc
 
@@ -198,11 +254,22 @@ def buildProgram (cfg : SailAuditConfig) (insns : List DecodedInsn) : Program :=
     freeAddrs := fun addr => (cfg.freeTargetOffset? addr).map (fun off => (off, cfg.expectWipeBytes))
     allocAddrs := fun addr => cfg.isAllocTarget addr
     secretCalleeAddrs := fun addr => cfg.isTailSecretCallee addr
+    secretObjRetAddrs := fun addr => cfg.isSecretObjRetTarget addr
   }
 
 def findRegIdx (r : X86Reg) : Nat → List X86Reg → Option Nat
   | _, [] => none
   | i, x :: xs => if x == r then some i else findRegIdx r (i + 1) xs
+
+def initObjPtrSlots (ptrFields : List Nat) : List (Nat × Int) :=
+  let rec goObjs : Nat → List Nat → List (Nat × Int)
+    | _, [] => []
+    | idx, n :: rest =>
+      let rec goSlots : Nat → List (Nat × Int)
+        | 0 => []
+        | k + 1 => goSlots k ++ [(idx, 8 + 8 * Int.ofNat k)]
+      goSlots n ++ goObjs (idx + 1) rest
+  goObjs 0 ptrFields
 
 /-- Initial abstract state at function entry derived from `cfg`. -/
 def initAbsState (cfg : SailAuditConfig) : AbsState :=
@@ -219,10 +286,13 @@ def initAbsState (cfg : SailAuditConfig) : AbsState :=
         | none    => .unknown
     regZero := fun _ => false
     flagsTaint := .pub
+    cfTaint := .pub
     secStackBytes := []
     wipedHeapBytes := []
     wipedStackBytes := []
     stackPtrs := []
+    objPtrSlots := initObjPtrSlots cfg.secretObjPtrFields
+    stackWipe := none
     freeChecked := false
   }
 
@@ -317,22 +387,45 @@ def resolveMemAddr (abs : AbsState) (ma : MemAddr) : PtrOrigin :=
         | .globalPtr    => .globalPtr
         | _             => .unknown
 
-/-- Taint of a memory load of width `w` at `ma` (fail-closed: untracked/heap loads are `.sec`!). -/
+/-- Default stack frame offset window (±1 MiB around entry `%rsp`) verified on `secStackBytes`. -/
+def stackOffInWindow (o : Int) : Bool :=
+  -1048576 ≤ o && o < 1048576
+
+/-- Taint of the flags tested by condition code `cc`.
+    Carry-only conditions (`b`/`ae`) depend strictly on `cfTaint`, so `bt`/`btq` on public
+    operands clears carry taint even after a call whose `flagsTaint` is `.sec`. -/
+def condFlagsTaint (abs : AbsState) : CondCode → Taint
+  | .b | .ae => abs.cfTaint
+  | _        => abs.flagsTaint
+
+/-- Taint of a memory load of width `w` at `ma` (fail-closed: untracked/scalar-heap loads are `.sec`;
+    64-bit loads from tracked public object-pointer slots in `objPtrSlots` are `.pub`!). -/
 def loadMemTaint (abs : AbsState) (ma : MemAddr) (w : OpWidth) : Taint :=
   match resolveMemAddr abs ma with
   | .spOff off   => stackBytesTaint abs off w
   | .globalPtr   => .pub
-  | .heapObj _ _ => .sec
+  | .heapObj id (some off) =>
+    if w == .w64 && abs.objPtrSlots.contains (id, off) then .pub else .sec
+  | .heapObj _ none => .sec
   | .unknown     => .sec
+
+def killWipeOnReg (sw : Option StackWipeState) (r : X86Reg) : Option StackWipeState :=
+  match sw with
+  | some s => if s.ptrReg == r then none else some s
+  | none   => none
+
+def clearWipeCmp (sw : Option StackWipeState) : Option StackWipeState :=
+  sw.map StackWipeState.clearCmp
 
 def setReg (abs : AbsState) (r : X86Reg) (t : Taint) (p : PtrOrigin := .unknown)
     (z : Bool := false) : AbsState :=
   let p' := if t == .pub then p else .unknown
   let z' := if t == .pub then z else false
   { abs with
-    regTaint := fun r' => if r' == r then t else abs.regTaint r'
-    regPtr   := fun r' => if r' == r then p' else abs.regPtr r'
-    regZero  := fun r' => if r' == r then z' else abs.regZero r' }
+    regTaint  := fun r' => if r' == r then t else abs.regTaint r'
+    regPtr    := fun r' => if r' == r then p' else abs.regPtr r'
+    regZero   := fun r' => if r' == r then z' else abs.regZero r'
+    stackWipe := killWipeOnReg abs.stackWipe r }
 
 /-- Combine new written value taint `valT` with existing register taint for width `w`.
     On 8/16-bit writes, upper bits are preserved so existing `.sec` taint survives! -/
@@ -353,13 +446,20 @@ def storeMemAbs (abs : AbsState) (ma : MemAddr) (w : OpWidth) (valT : Taint)
     { abs with
       secStackBytes := updateStackBytes abs off w valT
       wipedStackBytes := updateWipedStack abs.wipedStackBytes off w (valT == .pub && isZero)
-      stackPtrs := updateStackPtrs abs.stackPtrs off w (valT == .pub) valPtr }
+      stackPtrs := updateStackPtrs abs.stackPtrs off w (valT == .pub) valPtr
+      stackWipe := none }
   | .heapObj id off? =>
-    { abs with wipedHeapBytes := updateWipedHeap abs.wipedHeapBytes id off? w isZero }
+    let ptrSlots' :=
+      if valT == .pub then abs.objPtrSlots
+      else abs.objPtrSlots.filter (fun p => p.1 != id)
+    { abs with
+      wipedHeapBytes := updateWipedHeap abs.wipedHeapBytes id off? w isZero
+      objPtrSlots := ptrSlots'
+      stackWipe := none }
   | .globalPtr | .unknown =>
     -- Public non-zero write to unknown/global may alias wiped heap/stack unless zero; clear conservatively
-    if isZero then { abs with stackPtrs := [] }
-    else { abs with wipedHeapBytes := [], wipedStackBytes := [], stackPtrs := [] }
+    if isZero then { abs with stackPtrs := [], objPtrSlots := [], stackWipe := none }
+    else { abs with wipedHeapBytes := [], wipedStackBytes := [], stackPtrs := [], objPtrSlots := [], stackWipe := none }
 
 def callerSavedRegs : List X86Reg :=
   [.rax, .rcx, .rdx, .rsi, .rdi, .r8, .r9, .r10, .r11]
@@ -494,7 +594,7 @@ def checkInstr (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) :
       else []
     vFree ++ vStack ++ vTailWipe ++ vTailStackWipe ++ vAssert ++ vOut
   | .jccRel cc _ =>
-    if abs.flagsTaint == .pub then []
+    if condFlagsTaint abs cc == .pub then []
     else [mkV "secret-branch" s!"secret-dependent conditional branch `j{cc.toString}`"]
   | .jmpInd tgt =>
     let vSec :=
@@ -595,7 +695,17 @@ def stepAbs (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) : AbsSta
   match di.insn with
   | .movRR w dst src =>
     let p := if w == .w64 then abs.regPtr src else .unknown
-    setRegW abs w dst (abs.regTaint src) p (abs.regZero src)
+    let abs1 := setRegW abs w dst (abs.regTaint src) p (abs.regZero src)
+    let sw' : Option StackWipeState :=
+      if w == .w64 && src == .rsp && dst != .rsp && abs.regTaint .rsp == .pub then
+        match abs.regPtr .rsp with
+        | .spOff startOff =>
+          if stackOffInWindow startOff then
+            some { ptrReg := dst, startOff, stepDone := false, cmpEndOff := none }
+          else abs1.stackWipe
+        | _ => abs1.stackWipe
+      else abs1.stackWipe
+    { abs1 with stackWipe := sw' }
   | .movRI w dst imm =>
     let z := (imm &&& widthMask w) == 0#64
     setRegW abs w dst .pub .unknown z
@@ -605,12 +715,27 @@ def stepAbs (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) : AbsSta
       if w == .w64 && lt == .pub then
         match resolveMemAddr abs addr with
         | .spOff off => lookupStackPtr abs.stackPtrs off
+        | .heapObj id (some off) =>
+          if abs.objPtrSlots.contains (id, off) then
+            .heapObj (1024 + id * 64 + off.toNat / 8) none
+          else .unknown
         | _ => .unknown
       else .unknown
     setRegW abs w dst lt ptr false
   | .movStore w addr src =>
-    let valPtr := if abs.regTaint src == .pub then abs.regPtr src else .unknown
-    storeMemAbs abs addr w (abs.regTaint src) (abs.regTaint src == .pub && abs.regZero src) valPtr
+    let valT := abs.regTaint src
+    let isZero := valT == .pub && abs.regZero src
+    let valPtr := if valT == .pub then abs.regPtr src else .unknown
+    let abs1 := storeMemAbs abs addr w valT isZero valPtr
+    let sw' : Option StackWipeState :=
+      match abs.stackWipe with
+      | some sw =>
+        if w == .w64 && isZero && !sw.stepDone &&
+           addr == { base := some sw.ptrReg, index := none, scale := 1, disp := 0, ripRel := false } then
+          some { sw with stepDone := true, cmpEndOff := none }
+        else none
+      | none => none
+    { abs1 with stackWipe := sw' }
   | .movStoreImm w addr imm =>
     let isZero := (imm &&& widthMask w) == 0#64
     storeMemAbs abs addr w .pub isZero
@@ -644,14 +769,19 @@ def stepAbs (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) : AbsSta
       { abs1 with
         secStackBytes := updateStackBytes abs1 off' .w64 srcT
         wipedStackBytes := updateWipedStack abs1.wipedStackBytes off' .w64 false
-        stackPtrs := updateStackPtrs abs1.stackPtrs off' .w64 (srcT == .pub) valPtr }
-    | _ => { abs1 with wipedHeapBytes := [], wipedStackBytes := [], stackPtrs := [] }
+        stackPtrs := updateStackPtrs abs1.stackPtrs off' .w64 (srcT == .pub) valPtr
+        stackWipe := none }
+    | _ => { abs1 with wipedHeapBytes := [], wipedStackBytes := [], stackPtrs := [], objPtrSlots := [], stackWipe := none }
   | .pushM addr =>
     let valT := loadMemTaint abs addr .w64
     let valPtr :=
       if valT == .pub then
         match resolveMemAddr abs addr with
         | .spOff aoff => lookupStackPtr abs.stackPtrs aoff
+        | .heapObj id (some aoff) =>
+          if abs.objPtrSlots.contains (id, aoff) then
+            .heapObj (1024 + id * 64 + aoff.toNat / 8) none
+          else .unknown
         | _ => .unknown
       else .unknown
     let spPtr' := match abs.regPtr .rsp with
@@ -663,8 +793,9 @@ def stepAbs (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) : AbsSta
       { abs1 with
         secStackBytes := updateStackBytes abs1 off' .w64 valT
         wipedStackBytes := updateWipedStack abs1.wipedStackBytes off' .w64 false
-        stackPtrs := updateStackPtrs abs1.stackPtrs off' .w64 (valT == .pub) valPtr }
-    | _ => { abs1 with wipedHeapBytes := [], wipedStackBytes := [], stackPtrs := [] }
+        stackPtrs := updateStackPtrs abs1.stackPtrs off' .w64 (valT == .pub) valPtr
+        stackWipe := none }
+    | _ => { abs1 with wipedHeapBytes := [], wipedStackBytes := [], stackPtrs := [], objPtrSlots := [], stackWipe := none }
   | .pop dst =>
     let valT := match abs.regPtr .rsp with
       | .spOff off => stackBytesTaint abs off .w64
@@ -684,7 +815,7 @@ def stepAbs (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) : AbsSta
     -- Self-XOR and self-SUB at full register width (32/64-bit) always produce constant 0#64!
     if dst == src && (op == .xor_ || op == .sub) && w.overwritesFullReg then
       let abs1 := setReg abs dst .pub .unknown true
-      { abs1 with flagsTaint := .pub }
+      { abs1 with flagsTaint := .pub, cfTaint := .pub, stackWipe := clearWipeCmp abs1.stackWipe }
     else
       let cfT := if op.readsCarry then abs.flagsTaint else .pub
       let resT := Taint.join (abs.regTaint dst) (Taint.join (abs.regTaint src) cfT)
@@ -697,11 +828,11 @@ def stepAbs (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) : AbsSta
           | _, _ => .unknown
         else .unknown
       let abs1 := setRegW abs w dst resT ptr' false
-      { abs1 with flagsTaint := resT }
+      { abs1 with flagsTaint := resT, cfTaint := resT, stackWipe := clearWipeCmp abs1.stackWipe }
   | .aluRI op w dst imm =>
     if op == .and_ && (imm &&& widthMask w) == 0#64 && w.overwritesFullReg then
       let abs1 := setReg abs dst .pub .unknown true
-      { abs1 with flagsTaint := .pub }
+      { abs1 with flagsTaint := .pub, cfTaint := .pub, stackWipe := clearWipeCmp abs1.stackWipe }
     else
       let cfT := if op.readsCarry then abs.flagsTaint else .pub
       let resT := Taint.join (abs.regTaint dst) cfT
@@ -718,129 +849,184 @@ def stepAbs (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) : AbsSta
           | _, _ => .unknown
         else .unknown
       let abs1 := setRegW abs w dst resT ptr' false
-      { abs1 with flagsTaint := resT }
+      let sw' : Option StackWipeState :=
+        match abs.stackWipe with
+        | some sw =>
+          if op == .add && w == .w64 && imm == 8#64 && sw.ptrReg == dst && sw.stepDone then
+            some { sw with stepDone := false, cmpEndOff := none }
+          else clearWipeCmp abs1.stackWipe
+        | none => none
+      { abs1 with flagsTaint := resT, cfTaint := resT, stackWipe := sw' }
   | .aluRM op w dst addr =>
     let lt := loadMemTaint abs addr w
     let cfT := if op.readsCarry then abs.flagsTaint else .pub
     let resT := Taint.join (abs.regTaint dst) (Taint.join lt cfT)
     let abs1 := setRegW abs w dst resT .unknown false
-    { abs1 with flagsTaint := resT }
+    { abs1 with flagsTaint := resT, cfTaint := resT, stackWipe := clearWipeCmp abs1.stackWipe }
   | .aluMR op w addr src =>
     let lt := loadMemTaint abs addr w
     let cfT := if op.readsCarry then abs.flagsTaint else .pub
     let resT := Taint.join lt (Taint.join (abs.regTaint src) cfT)
     let abs1 := storeMemAbs abs addr w resT false
-    { abs1 with flagsTaint := resT }
+    { abs1 with flagsTaint := resT, cfTaint := resT }
   | .aluMI op w addr _ =>
     let lt := loadMemTaint abs addr w
     let cfT := if op.readsCarry then abs.flagsTaint else .pub
     let resT := Taint.join lt cfT
     let abs1 := storeMemAbs abs addr w resT false
-    { abs1 with flagsTaint := resT }
+    { abs1 with flagsTaint := resT, cfTaint := resT }
   | .unaryR op w dst =>
     let t := abs.regTaint dst
     let flT := match op with
       | .not_ => abs.flagsTaint
       | .inc | .dec => Taint.join t abs.flagsTaint
       | .neg => t
+    let cfT := match op with
+      | .not_ | .inc | .dec => abs.cfTaint
+      | .neg => t
     let abs1 := setRegW abs w dst t .unknown false
-    { abs1 with flagsTaint := flT }
+    let sw' := if op == .not_ then abs1.stackWipe else clearWipeCmp abs1.stackWipe
+    { abs1 with flagsTaint := flT, cfTaint := cfT, stackWipe := sw' }
   | .unaryM op w addr =>
     let lt := loadMemTaint abs addr w
     let flT := match op with
       | .not_ => abs.flagsTaint
       | .inc | .dec => Taint.join lt abs.flagsTaint
       | .neg => lt
+    let cfT := match op with
+      | .not_ | .inc | .dec => abs.cfTaint
+      | .neg => lt
     let abs1 := storeMemAbs abs addr w lt false
-    { abs1 with flagsTaint := flT }
+    { abs1 with flagsTaint := flT, cfTaint := cfT }
   | .imulRR w dst src =>
     let t := Taint.join (abs.regTaint dst) (abs.regTaint src)
     let abs1 := setRegW abs w dst t .unknown false
-    { abs1 with flagsTaint := Taint.join abs.flagsTaint t }
+    { abs1 with flagsTaint := Taint.join abs.flagsTaint t, cfTaint := t, stackWipe := clearWipeCmp abs1.stackWipe }
   | .imulRM w dst addr =>
     let t := Taint.join (abs.regTaint dst) (loadMemTaint abs addr w)
     let abs1 := setRegW abs w dst t .unknown false
-    { abs1 with flagsTaint := Taint.join abs.flagsTaint t }
+    { abs1 with flagsTaint := Taint.join abs.flagsTaint t, cfTaint := t, stackWipe := clearWipeCmp abs1.stackWipe }
   | .imulRRI w dst src _ =>
     let t := abs.regTaint src
     let abs1 := setRegW abs w dst t .unknown false
-    { abs1 with flagsTaint := Taint.join abs.flagsTaint t }
+    { abs1 with flagsTaint := Taint.join abs.flagsTaint t, cfTaint := t, stackWipe := clearWipeCmp abs1.stackWipe }
   | .imulRMI w dst addr _ =>
     let t := loadMemTaint abs addr w
     let abs1 := setRegW abs w dst t .unknown false
-    { abs1 with flagsTaint := Taint.join abs.flagsTaint t }
+    { abs1 with flagsTaint := Taint.join abs.flagsTaint t, cfTaint := t, stackWipe := clearWipeCmp abs1.stackWipe }
   | .mulR w src =>
     let t := Taint.join (abs.regTaint .rax) (abs.regTaint src)
     match w with
     | .w8 =>
       let abs1 := setRegW abs .w16 .rax t .unknown false
-      { abs1 with flagsTaint := Taint.join abs.flagsTaint t }
+      { abs1 with flagsTaint := Taint.join abs.flagsTaint t, cfTaint := t, stackWipe := clearWipeCmp abs1.stackWipe }
     | _ =>
       let abs1 := setRegW abs w .rax t .unknown false
       let abs2 := setRegW abs1 w .rdx t .unknown false
-      { abs2 with flagsTaint := Taint.join abs.flagsTaint t }
+      { abs2 with flagsTaint := Taint.join abs.flagsTaint t, cfTaint := t, stackWipe := clearWipeCmp abs2.stackWipe }
   | .bswap w dst =>
     setRegW abs w dst (abs.regTaint dst) .unknown (abs.regZero dst)
   | .btRI _ src _ =>
-    { abs with flagsTaint := Taint.join abs.flagsTaint (abs.regTaint src) }
+    let t := abs.regTaint src
+    { abs with flagsTaint := Taint.join abs.flagsTaint t, cfTaint := t }
   | .btRR _ src bitReg =>
-    { abs with flagsTaint := Taint.join abs.flagsTaint (Taint.join (abs.regTaint src) (abs.regTaint bitReg)) }
+    let t := Taint.join (abs.regTaint src) (abs.regTaint bitReg)
+    { abs with flagsTaint := Taint.join abs.flagsTaint t, cfTaint := t }
   | .shiftR _ w dst cnt =>
     let cntT := match cnt with | .imm _ => .pub | .cl => abs.regTaint .rcx
     let t := Taint.join (abs.regTaint dst) cntT
     let abs1 := setRegW abs w dst t .unknown false
-    { abs1 with flagsTaint := Taint.join abs.flagsTaint t }
+    { abs1 with flagsTaint := Taint.join abs.flagsTaint t, cfTaint := Taint.join abs.cfTaint t,
+                stackWipe := clearWipeCmp abs1.stackWipe }
   | .shiftDoubleR _ w dst src cnt =>
     let cntT := match cnt with | .imm _ => .pub | .cl => abs.regTaint .rcx
     let t := Taint.join (abs.regTaint dst) (Taint.join (abs.regTaint src) cntT)
     let abs1 := setRegW abs w dst t .unknown false
-    { abs1 with flagsTaint := Taint.join abs.flagsTaint t }
-  | .cmpRR _ lhs rhs =>
-    { abs with flagsTaint := Taint.join (abs.regTaint lhs) (abs.regTaint rhs) }
+    { abs1 with flagsTaint := Taint.join abs.flagsTaint t, cfTaint := Taint.join abs.cfTaint t,
+                stackWipe := clearWipeCmp abs1.stackWipe }
+  | .cmpRR w lhs rhs =>
+    let flT := Taint.join (abs.regTaint lhs) (abs.regTaint rhs)
+    let sw' : Option StackWipeState :=
+      match abs.stackWipe with
+      | some sw =>
+        if w == .w64 && !sw.stepDone then
+          if lhs == sw.ptrReg then
+            match abs.regPtr rhs with
+            | .spOff endOff => some { sw with cmpEndOff := some endOff }
+            | _ => some { sw with cmpEndOff := none }
+          else if rhs == sw.ptrReg then
+            match abs.regPtr lhs with
+            | .spOff endOff => some { sw with cmpEndOff := some endOff }
+            | _ => some { sw with cmpEndOff := none }
+          else some { sw with cmpEndOff := none }
+        else some { sw with cmpEndOff := none }
+      | none => none
+    { abs with flagsTaint := flT, cfTaint := flT, stackWipe := sw' }
   | .cmpRI _ lhs _ =>
-    { abs with flagsTaint := abs.regTaint lhs }
+    let flT := abs.regTaint lhs
+    { abs with flagsTaint := flT, cfTaint := flT, stackWipe := clearWipeCmp abs.stackWipe }
   | .cmpRM w lhs addr =>
-    { abs with flagsTaint := Taint.join (abs.regTaint lhs) (loadMemTaint abs addr w) }
+    let flT := Taint.join (abs.regTaint lhs) (loadMemTaint abs addr w)
+    { abs with flagsTaint := flT, cfTaint := flT, stackWipe := clearWipeCmp abs.stackWipe }
   | .cmpMR w addr rhs =>
-    { abs with flagsTaint := Taint.join (loadMemTaint abs addr w) (abs.regTaint rhs) }
+    let flT := Taint.join (loadMemTaint abs addr w) (abs.regTaint rhs)
+    { abs with flagsTaint := flT, cfTaint := flT, stackWipe := clearWipeCmp abs.stackWipe }
   | .cmpMI w addr _ =>
-    { abs with flagsTaint := loadMemTaint abs addr w }
+    let flT := loadMemTaint abs addr w
+    { abs with flagsTaint := flT, cfTaint := flT, stackWipe := clearWipeCmp abs.stackWipe }
   | .testRR _ lhs rhs =>
-    { abs with flagsTaint := Taint.join (abs.regTaint lhs) (abs.regTaint rhs) }
+    let flT := Taint.join (abs.regTaint lhs) (abs.regTaint rhs)
+    { abs with flagsTaint := flT, cfTaint := flT, stackWipe := clearWipeCmp abs.stackWipe }
   | .testRI _ lhs _ =>
-    { abs with flagsTaint := abs.regTaint lhs }
+    let flT := abs.regTaint lhs
+    { abs with flagsTaint := flT, cfTaint := flT, stackWipe := clearWipeCmp abs.stackWipe }
   | .testMR w addr rhs =>
-    { abs with flagsTaint := Taint.join (loadMemTaint abs addr w) (abs.regTaint rhs) }
+    let flT := Taint.join (loadMemTaint abs addr w) (abs.regTaint rhs)
+    { abs with flagsTaint := flT, cfTaint := flT, stackWipe := clearWipeCmp abs.stackWipe }
   | .testMI w addr _ =>
-    { abs with flagsTaint := loadMemTaint abs addr w }
-  | .setcc _ dst =>
-    setRegW abs .w8 dst abs.flagsTaint .unknown false
-  | .cmovcc _ w dst src =>
-    let t := Taint.join abs.flagsTaint (Taint.join (abs.regTaint dst) (abs.regTaint src))
+    let flT := loadMemTaint abs addr w
+    { abs with flagsTaint := flT, cfTaint := flT, stackWipe := clearWipeCmp abs.stackWipe }
+  | .setcc cc dst =>
+    setRegW abs .w8 dst (condFlagsTaint abs cc) .unknown false
+  | .cmovcc cc w dst src =>
+    let t := Taint.join (condFlagsTaint abs cc) (Taint.join (abs.regTaint dst) (abs.regTaint src))
     setRegW abs w dst t .unknown false
   | .jmpRel _ | .jccRel _ _ | .jmpInd _ | .ret | .nop | .int3 => abs
-  | .clc => abs  -- preserves flagsTaint (public stays public, secret stays secret)
+  | .clc => { abs with cfTaint := .pub }
   | .cqo =>
     setReg abs .rdx (abs.regTaint .rax) .unknown false
   | .callRel rel =>
     let target := di.relTarget rel
     if cfg.isFreeTarget target then
-      { abs with freeChecked := true }
+      { abs with freeChecked := true, stackWipe := none }
     else if cfg.isAllocTarget target then
       -- Allocator (`malloc` / `lean_alloc_small_object_core`): returns a fresh heap object pointer in `rax`
       let freshObjId := 16 + di.addr.toNat
       let abs1 := callerSavedRegs.foldl (fun s r =>
         if r == .rax then setReg s r .pub (.heapObj freshObjId none) false
         else setReg s r .sec .unknown false) abs
-      { abs1 with flagsTaint := .sec, wipedHeapBytes := [], wipedStackBytes := [], stackPtrs := [] }
+      { abs1 with flagsTaint := .sec, cfTaint := .sec, wipedHeapBytes := [], wipedStackBytes := [],
+                  stackPtrs := [], stackWipe := none }
+    else if cfg.isSecretObjRetTarget target then
+      -- Verified `@[secret]` callee returning a heap-object pointer (e.g. `@* SecretFe`):
+      -- `%rax` is a public pointer to a secret heap object; all other caller-saved regs & flags are `.sec`.
+      let freshObjId := 16 + di.addr.toNat
+      let abs1 := callerSavedRegs.foldl (fun s r =>
+        if r == .rax then setReg s r .pub (.heapObj freshObjId none) false
+        else setReg s r .sec .unknown false) abs
+      { abs1 with flagsTaint := .sec, cfTaint := .sec, wipedHeapBytes := [], wipedStackBytes := [],
+                  stackPtrs := [], stackWipe := none }
     else
       -- Callee: clobbers caller-saved regs (including `rax`) and flags to `.sec`,
       -- clears wiped heap/stack knowledge so wipes must follow any call.
       let abs1 := callerSavedRegs.foldl (fun s r => setReg s r .sec .unknown false) abs
-      { abs1 with flagsTaint := .sec, wipedHeapBytes := [], wipedStackBytes := [], stackPtrs := [] }
+      let ptrSlots' := if cfg.isSecretCalleeTarget target then abs.objPtrSlots else []
+      { abs1 with flagsTaint := .sec, cfTaint := .sec, wipedHeapBytes := [], wipedStackBytes := [],
+                  stackPtrs := [], objPtrSlots := ptrSlots', stackWipe := none }
   | .callInd _ =>
     let abs1 := callerSavedRegs.foldl (fun s r => setReg s r .sec .unknown false) abs
-    { abs1 with flagsTaint := .sec, wipedHeapBytes := [], wipedStackBytes := [], stackPtrs := [] }
+    { abs1 with flagsTaint := .sec, cfTaint := .sec, wipedHeapBytes := [], wipedStackBytes := [],
+                stackPtrs := [], objPtrSlots := [], stackWipe := none }
   | .divR _ w divisor =>
     let t := Taint.join (abs.regTaint .rax) (Taint.join (abs.regTaint .rdx) (abs.regTaint divisor))
     let abs1 := setRegW abs w .rax t .unknown false
@@ -852,14 +1038,42 @@ def stepAbs (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) : AbsSta
     let cfT := if op.readsCarry then abs.flagsTaint else .pub
     let resT := Taint.join lt cfT
     let abs1 := storeMemAbs abs addr w resT false
-    { abs1 with flagsTaint := resT }
+    { abs1 with flagsTaint := resT, cfTaint := resT }
   | .lockAluMR op w addr src =>
     let lt := loadMemTaint abs addr w
     let cfT := if op.readsCarry then abs.flagsTaint else .pub
     let resT := Taint.join lt (Taint.join (abs.regTaint src) cfT)
     let abs1 := storeMemAbs abs addr w resT false
-    { abs1 with flagsTaint := resT }
+    { abs1 with flagsTaint := resT, cfTaint := resT }
   | .simdOp _ => abs
+
+/-- Edge-sensitive abstract transfer function.
+    Identical to `stepAbs` for every instruction except `jne` (`.jccRel .ne rel`), where:
+    - the taken back-edge clears `cmpEndOff` so the stack-wipe loop invariant converges;
+    - the fallthrough exit edge (`zf = true`, i.e., `ptrReg == sp0 + endOff`) retires all
+      `secStackBytes` in `[startOff, endOff)` and records `[startOff, endOff)` in `wipedStackBytes`. -/
+def stepAbsEdge (cfg : SailAuditConfig) (abs : AbsState) (di : DecodedInsn) (spc : BitVec 64) : AbsState :=
+  match di.insn with
+  | .jccRel .ne rel =>
+    if spc == di.nextPc && spc != di.relTarget rel then
+      match abs.stackWipe with
+      | some sw =>
+        match sw.cmpEndOff with
+        | some endOff =>
+          if !sw.stepDone && sw.startOff ≤ endOff &&
+             stackOffInWindow sw.startOff && stackOffInWindow endOff then
+            let nBytes := (endOff - sw.startOff).toNat
+            let rng := byteRange sw.startOff nBytes
+            { abs with
+              secStackBytes := abs.secStackBytes.filter (fun o => !(sw.startOff ≤ o && o < endOff))
+              wipedStackBytes := dedupList (abs.wipedStackBytes ++ rng)
+              stackWipe := none }
+          else { abs with stackWipe := clearWipeCmp abs.stackWipe }
+        | none => { abs with stackWipe := clearWipeCmp abs.stackWipe }
+      | none => abs
+    else
+      { abs with stackWipe := clearWipeCmp abs.stackWipe }
+  | _ => stepAbs cfg abs di
 
 /-! ## Control-Flow Successors, Worklist Solver, and Post-Fixed-Point Verifier -/
 
@@ -904,18 +1118,14 @@ def computeInvariant (cfg : SailAuditConfig) (prog : Program) (fuel : Nat) :
     | f + 1, pc :: wl, inv =>
       match lookupInv inv pc, prog.fetch pc with
       | some abs, some di =>
-        let post := stepAbs cfg abs di
         let succs := succPcs cfg di
         let (inv', wl') := succs.foldl (fun (accInv, accWl) spc =>
+          let post := stepAbsEdge cfg abs di spc
           let (accInv', changed) := upsertInv accInv spc post
           (accInv', if changed then accWl ++ [spc] else accWl)) (inv, wl)
         go f wl' inv'
       | _, _ => go f wl inv
   go fuel [cfg.entryPc] [(cfg.entryPc, init)]
-
-/-- Default stack frame offset window (±1 MiB around entry `%rsp`) verified on `secStackBytes`. -/
-def stackOffInWindow (o : Int) : Bool :=
-  -1048576 ≤ o && o < 1048576
 
 /-- Decidable **post-fixed-point certificate verifier**.
     Checks that `inv` is a genuine inductive post-fixed-point over all reachable PCs:
@@ -924,7 +1134,7 @@ def stackOffInWindow (o : Int) : Bool :=
        - `prog.fetch pc = some di` with `di.addr = pc`,
        - every tracked secret stack byte offset lies within the ±1 MiB stack window,
        - `checkInstr cfg abs di = []` (zero violations!),
-       - for every `spc ∈ succPcs cfg di`, `lookupInv inv spc = some absNext` with `stepAbs cfg abs di ⊑ absNext`. -/
+       - for every `spc ∈ succPcs cfg di`, `lookupInv inv spc = some absNext` with `stepAbsEdge cfg abs di spc ⊑ absNext`. -/
 def verifyPostFixpoint (cfg : SailAuditConfig) (prog : Program)
     (inv : List (BitVec 64 × AbsState)) : Bool :=
   let entryOk :=
@@ -941,7 +1151,7 @@ def verifyPostFixpoint (cfg : SailAuditConfig) (prog : Program)
       (checkInstr cfg abs di).isEmpty &&
       (succPcs cfg di).all (fun spc =>
         match lookupInv inv spc with
-        | some aNext => AbsState.le (stepAbs cfg abs di) aNext
+        | some aNext => AbsState.le (stepAbsEdge cfg abs di spc) aNext
         | none       => false))
   entryOk && edgesOk
 

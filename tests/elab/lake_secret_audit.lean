@@ -43,3 +43,34 @@ open Lake
 #guard isX86_64CcTarget "/usr/bin/aarch64-linux-gnu-gcc" #["-O3"] == false
 -- Directory names containing `x86_64` must not fool `isX86_64CcTarget` when the compiler is `aarch64`.
 #guard isX86_64CcTarget "/tmp/x86_64_host/bin/aarch64-linux-gnu-gcc" #["-O3"] == false
+
+-- `isMachO64Arm64Binary` and `isElf64X86Binary` header classification (issue #10).
+private def mkMachO64Hdr (cputype filetype : Nat) : ByteArray :=
+  let pushU32 (b : ByteArray) (v : Nat) : ByteArray :=
+    let b := b.push (UInt8.ofNat (v % 256))
+    let b := b.push (UInt8.ofNat ((v / 256) % 256))
+    let b := b.push (UInt8.ofNat ((v / 65536) % 256))
+    b.push (UInt8.ofNat ((v / 16777216) % 256))
+  let b := pushU32 ByteArray.empty 0xfeedfacf
+  let b := pushU32 b cputype
+  let b := pushU32 b 0
+  pushU32 b filetype
+
+#eval show IO Unit from do
+  IO.FS.withTempDir fun dir => do
+    let pExec := dir / "arm64_exec"
+    let pDylib := dir / "arm64_dylib"
+    let pObj := dir / "arm64_obj"
+    let pX86Mach := dir / "x86_macho"
+    let pTrunc := dir / "trunc"
+    IO.FS.writeBinFile pExec (mkMachO64Hdr 0x0100000c 2)
+    IO.FS.writeBinFile pDylib (mkMachO64Hdr 0x0100000c 6)
+    IO.FS.writeBinFile pObj (mkMachO64Hdr 0x0100000c 1)
+    IO.FS.writeBinFile pX86Mach (mkMachO64Hdr 0x01000007 2)
+    IO.FS.writeBinFile pTrunc (ByteArray.mk #[0xcf, 0xfa, 0xed, 0xfe])
+    assert! (← isMachO64Arm64Binary pExec)
+    assert! (← isMachO64Arm64Binary pDylib)
+    assert! !(← isMachO64Arm64Binary pObj)
+    assert! !(← isMachO64Arm64Binary pX86Mach)
+    assert! !(← isMachO64Arm64Binary pTrunc)
+    assert! !(← isElf64X86Binary pExec)

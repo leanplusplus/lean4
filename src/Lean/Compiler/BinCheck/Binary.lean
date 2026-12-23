@@ -48,9 +48,12 @@ def MachOStubTable.inStubSection (t : MachOStubTable) (addr : Nat) : Bool :=
 
 /-- Result of validating a linked binary and extracting any Mach-O stub symbol mapping. -/
 structure BinaryInfo where
-  format : BinaryFormat
-  isa?   : Option Isa := none
-  stubs  : MachOStubTable := {}
+  format   : BinaryFormat
+  isa?     : Option Isa := none
+  stubs    : MachOStubTable := {}
+  /-- Defined non-debug symbol `(name, virtualAddr)` pairs extracted from `LC_SYMTAB`
+      (preserving ICF-folded aliases at identical addresses). -/
+  symAddrs : List (String × Nat) := []
   deriving Repr, BEq, Inhabited
 
 /-! ## Total Bounds-Checked Binary Readers -/
@@ -265,6 +268,25 @@ private def resolveStubSectionEntries (bs : ByteArray) (le : Bool)
         go rem (idx + 1) acc'
   go count 0 []
 
+private def parseMachOSymAddrs (bs : ByteArray) (le : Bool) (symtab : SymtabInfo) :
+    List (String × Nat) :=
+  if symtab.symoff + symtab.nsyms * 16 > bs.size || symtab.stroff + symtab.strsize > bs.size then []
+  else
+    let strEnd := symtab.stroff + symtab.strsize
+    let rec go : Nat → Nat → List (String × Nat) → List (String × Nat)
+      | 0, _, acc => acc.reverse
+      | rem + 1, idx, acc =>
+        let off := symtab.symoff + idx * 16
+        match readU32? bs off le, byteAt? bs (off + 4), byteAt? bs (off + 5), readU64? bs (off + 8) le with
+        | some nStrx, some nType, some nSect, some nVal =>
+          if (nType &&& 0xe0) == 0 && (nType &&& 0x0e) == 0x0e && nSect > 0 && nVal != 0 && nStrx < symtab.strsize then
+            match readCString? bs (symtab.stroff + nStrx) strEnd with
+            | some nm => go rem (idx + 1) (if nm.isEmpty then acc else (nm, nVal) :: acc)
+            | none    => go rem (idx + 1) acc
+          else go rem (idx + 1) acc
+        | _, _, _, _ => go rem (idx + 1) acc
+    go symtab.nsyms 0 []
+
 private def inspectMachO64 (bs : ByteArray) (le : Bool) : Except String BinaryInfo := do
   if bs.size < 32 then
     .error "truncated 64-bit Mach-O header"
@@ -294,8 +316,11 @@ private def inspectMachO64 (bs : ByteArray) (le : Bool) : Except String BinaryIn
     if cputype == cpuTypeArm64 then some .arm64
     else if cputype == cpuTypeX8664 then some .x86_64
     else none
+  let symAddrs := match symtab? with
+    | some st => parseMachOSymAddrs bs le st
+    | none    => []
   if nonEmptySects.isEmpty then
-    return { format := .machO64, isa?, stubs := {} }
+    return { format := .machO64, isa?, stubs := {}, symAddrs }
   let some symtab := symtab?
     | .error "Mach-O binary has S_SYMBOL_STUBS section(s) but is missing LC_SYMTAB"
   let some dysymtab := dysymtab?
@@ -309,7 +334,7 @@ private def inspectMachO64 (bs : ByteArray) (le : Bool) : Except String BinaryIn
   let entries ← nonEmptySects.foldlM (fun acc sect => do
     let es ← resolveStubSectionEntries bs le symtab dysymtab sect
     pure (acc ++ es)) []
-  return { format := .machO64, isa?, stubs := { entries, ranges } }
+  return { format := .machO64, isa?, stubs := { entries, ranges }, symAddrs }
 
 private def inspectElf (bs : ByteArray) : Except String BinaryInfo := do
   if bs.size < 20 then

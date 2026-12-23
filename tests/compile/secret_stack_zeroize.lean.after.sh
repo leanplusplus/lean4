@@ -86,4 +86,17 @@ assert len(zero_qwords) >= 8, (
 assert ("InlineAsm Start" in fn_asm) or ("#APP" in fn_asm), (
     f"expected explicit inline-asm DSE barrier in -O3 x86-64 asm:\n{fn_asm}"
 )
+
+# Per-function frame wipe must NOT be inlined into callers (`_lean_main`, `___boxed`, or mid-body of `lean_test_secret_stack_temp_eq`).
+temp_wipes = re.findall(r"leaq\s+-40\(%rbp\),\s*%rcx", fn_asm)
+assert len(temp_wipes) == 1, (
+    f"expected exactly 1 epilogue frame wipe in lean_test_secret_stack_temp_eq (no inlined callee wipe), got {len(temp_wipes)}:\n{fn_asm}"
+)
+for caller_pat in (r"_?_lean_main", r"_?initialize_[^\s:]+", r"[^\s:]+___boxed"):
+    for cm in re.finditer(rf"(?m)^({caller_pat}):[^\n]*\n(.*?)(?:^\s*\.cfi_endproc|\Z)", asm, re.DOTALL):
+        cname, casm = cm.group(1), cm.group(2)
+        leaked = re.findall(r"leaq\s+-40\(%rbp\),\s*%rcx", casm)
+        assert len(leaked) == 0, (
+            f"unexpected inlined frame wipe in non-secret caller `{cname}` ({len(leaked)} found):\n{casm}"
+        )
 PY

@@ -7,6 +7,7 @@ import Lean.Compiler.BinCheck.Manifest
 import Lean.Compiler.BinCheck.Doit
 import Lean.Compiler.BinCheck.Binary
 import Lean.Compiler.BinCheck.Audit
+import Lean.Compiler.BinCheck.MachOArm64
 import Lean.Compiler.BinCheck.Sail.Types
 import Lean.Compiler.BinCheck.Sail.DecoderX86
 import Lean.Compiler.BinCheck.Sail.ElfExtract
@@ -28,6 +29,7 @@ open Lean.Compiler.BinCheck.Manifest
 open Lean.Compiler.BinCheck.Doit
 open Lean.Compiler.BinCheck.Binary
 open Lean.Compiler.BinCheck.Audit
+open Lean.Compiler.BinCheck.MachOArm64
 open Lean.Compiler.BinCheck.Sail
 
 namespace Lean.Compiler.BinCheck
@@ -1427,7 +1429,8 @@ private def matchesManifestSymbol (manifestSyms : List String) (nm : String) : B
   manifestSyms.contains s0 || manifestSyms.contains s1
 
 private def buildSailConfigFromSpec (img : ElfImage) (manifestCleanSyms : List String)
-    (spec : SymbolSpec) (entryPc : BitVec 64) : Except String SailAuditConfig := do
+    (manifestObjRetSyms : List String) (spec : SymbolSpec) (entryPc : BitVec 64) :
+    Except String SailAuditConfig := do
   let parseRegList (label : String) (rs : List String) : Except String (List X86Reg) :=
     rs.mapM (fun r =>
       match X86Reg.ofString? r with
@@ -1436,12 +1439,15 @@ private def buildSailConfigFromSpec (img : ElfImage) (manifestCleanSyms : List S
   let secRegs ← parseRegList "secretRegs" spec.secretRegs
   let pubRegs ← parseRegList "pubRegs" spec.pubRegs
   let objRegs ← parseRegList "objShapes" (spec.objShapes.map (·.reg))
+  let objPtrFields : List Nat := spec.objShapes.map (·.ptrFields)
   let targetNames := img.addrToName.map (fun (a, nm) => (BitVec.ofNat 64 a, nm))
   let freeTargets := targetNames.filterMap (fun (a, nm) => if isSailRawFreeName nm then some a else none)
   let leanObjFreeTargets := targetNames.filterMap (fun (a, nm) => if isSailLeanObjFreeName nm then some a else none)
   let allocTargets := targetNames.filterMap (fun (a, nm) => if isSailAllocName nm then some a else none)
   let secretCalleeTargets := targetNames.filterMap (fun (a, nm) =>
     if matchesManifestSymbol manifestCleanSyms nm then some a else none)
+  let secretObjRetTargets := targetNames.filterMap (fun (a, nm) =>
+    if matchesManifestSymbol manifestObjRetSyms nm then some a else none)
   let assertTargets := targetNames.filterMap (fun (a, nm) => if isSailAssertName nm then some a else none)
   let outlinedTargets := targetNames.filterMap (fun (a, nm) => if isSailOutlinedName nm then some a else none)
   return {
@@ -1450,12 +1456,14 @@ private def buildSailConfigFromSpec (img : ElfImage) (manifestCleanSyms : List S
     secretRegs := secRegs
     pubRegs := pubRegs
     secretObjRegs := objRegs
+    secretObjPtrFields := objPtrFields
     expectWipeBytes := spec.expectWipeBytes
     expectStackWipeBytes := spec.expectStackWipeBytes
     freeTargets
     leanObjFreeTargets
     allocTargets
     secretCalleeTargets
+    secretObjRetTargets
     assertTargets
     outlinedTargets
     targetNames
@@ -2055,6 +2063,407 @@ private def runSailSelfTests : IO (Nat × Nat) := do
     | _, .error e =>
       IO.println s!"  [FAIL] {padRight "sail/elf64_e2e_no_objdump" 34} decode bc_mut_branch failed: {e}"
       failed := failed + 1
+  -- D. Issue #9 controls: per-function x86-64 epilogue frame-wipe loop, ptrFields/retIsObjPtr, btq CF after call
+  let runSailCtrl (name : String) (cfg : SailAuditConfig) (bytes : ByteArray)
+      (expectClean : Bool) (expectedKinds : List String := []) : IO Bool := do
+    match decodeBytesX86 bytes cfg.entryPc with
+    | .error e =>
+      IO.println s!"  [FAIL] {padRight name 34} decode failed: {e}"
+      return false
+    | .ok insns =>
+      let rep := analyzeSailFn cfg insns
+      let ok :=
+        if expectClean then rep.isClean && rep.postFixpointVerified
+        else !rep.isClean && expectedKinds.all (fun k => rep.findingKinds.contains k)
+      if ok then
+        let tag := if rep.isClean then s!"CLEAN (pfp={rep.postFixpointVerified})" else s!"CAUGHT {rep.findingKinds}"
+        IO.println s!"  [PASS] {padRight name 34} {tag}"
+        return true
+      else
+        IO.println s!"  [FAIL] {padRight name 34} clean={rep.isClean} pfp={rep.postFixpointVerified} kinds={rep.findingKinds}"
+        return false
+  -- D1. Positive: secret spilled to -0x10(%rbp) and -0x18(%rbp), wiped by scalar DOIT loop before ret.
+  -- 1000: 55                      push %rbp
+  -- 1001: 48 89 e5                mov %rsp, %rbp
+  -- 1004: 48 83 ec 20             sub $0x20, %rsp
+  -- 1008: 48 89 7d f0             mov %rdi, -0x10(%rbp)
+  -- 100c: 48 89 75 e8             mov %rsi, -0x18(%rbp)
+  -- 1010: 48 8b 45 f0             mov -0x10(%rbp), %rax
+  -- 1014: 48 33 45 e8             xor -0x18(%rbp), %rax
+  -- 1018: 48 81 ec 80 00 00 00    sub $0x80, %rsp
+  -- 101f: 48 89 e7                mov %rsp, %rdi
+  -- 1022: 48 8d 4d 00             lea 0x0(%rbp), %rcx
+  -- 1026: 31 d2                   xor %edx, %edx
+  -- 1028: 48 89 17                mov %rdx, (%rdi)
+  -- 102b: 48 83 c7 08             add $0x8, %rdi
+  -- 102f: 48 39 cf                cmp %rcx, %rdi
+  -- 1032: 75 f4                   jne 1028
+  -- 1034: 48 81 c4 80 00 00 00    add $0x80, %rsp
+  -- 103b: 48 83 c4 20             add $0x20, %rsp
+  -- 103f: 5d                      pop %rbp
+  -- 1040: c3                      ret
+  let perFnWipeCleanBytes := ByteArray.mk #[
+    0x55,
+    0x48, 0x89, 0xe5,
+    0x48, 0x83, 0xec, 0x20,
+    0x48, 0x89, 0x7d, 0xf0,
+    0x48, 0x89, 0x75, 0xe8,
+    0x48, 0x8b, 0x45, 0xf0,
+    0x48, 0x33, 0x45, 0xe8,
+    0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00,
+    0x48, 0x89, 0xe7,
+    0x48, 0x8d, 0x4d, 0x00,
+    0x31, 0xd2,
+    0x48, 0x89, 0x17,
+    0x48, 0x83, 0xc7, 0x08,
+    0x48, 0x39, 0xcf,
+    0x75, 0xf4,
+    0x48, 0x81, 0xc4, 0x80, 0x00, 0x00, 0x00,
+    0x48, 0x83, 0xc4, 0x20,
+    0x5d,
+    0xc3
+  ]
+  if ← runSailCtrl "sail/x86_perfn_frame_wipe_clean"
+      { symbol := "perfn_wipe_clean", entryPc := 0x1000#64, secretRegs := [.rdi, .rsi] }
+      perFnWipeCleanBytes true then passed := passed + 1 else failed := failed + 1
+  -- D2. Negative control: partial frame wipe stopping at -0x10(%rbp) leaves -0x10(%rbp) unwiped!
+  let perFnWipePartialBytes := ByteArray.mk #[
+    0x55,
+    0x48, 0x89, 0xe5,
+    0x48, 0x83, 0xec, 0x20,
+    0x48, 0x89, 0x7d, 0xf0,
+    0x48, 0x89, 0x75, 0xe8,
+    0x48, 0x8b, 0x45, 0xf0,
+    0x48, 0x33, 0x45, 0xe8,
+    0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00,
+    0x48, 0x89, 0xe7,
+    0x48, 0x8d, 0x4d, 0xf0, -- stops BEFORE -0x10(%rbp)!
+    0x31, 0xd2,
+    0x48, 0x89, 0x17,
+    0x48, 0x83, 0xc7, 0x08,
+    0x48, 0x39, 0xcf,
+    0x75, 0xf4,
+    0x48, 0x81, 0xc4, 0x80, 0x00, 0x00, 0x00,
+    0x48, 0x83, 0xc4, 0x20,
+    0x5d,
+    0xc3
+  ]
+  if ← runSailCtrl "sail/x86_perfn_wipe_partial_fail"
+      { symbol := "perfn_wipe_partial", entryPc := 0x1000#64, secretRegs := [.rdi, .rsi] }
+      perFnWipePartialBytes false ["unwiped-stack-spill"] then passed := passed + 1 else failed := failed + 1
+  -- D3. Positive: ptrFields=2 container struct — loads public child ptr at +8 into %rbx, dereferences (%rbx)
+  let ptrFieldsCleanBytes := ByteArray.mk #[
+    0x53,                   -- push %rbx
+    0x48, 0x8b, 0x5f, 0x08, -- mov 0x8(%rdi), %rbx (child secret obj ptr -> public)
+    0x48, 0x8b, 0x03,       -- mov (%rbx), %rax    (deref -> secret scalar)
+    0x48, 0x33, 0x43, 0x08, -- xor 0x8(%rbx), %rax
+    0x5b,                   -- pop %rbx
+    0xc3                    -- ret
+  ]
+  if ← runSailCtrl "sail/x86_ptr_fields_clean"
+      { symbol := "ptr_fields_clean", entryPc := 0x1000#64,
+        secretObjRegs := [.rdi], secretObjPtrFields := [2] }
+      ptrFieldsCleanBytes true then passed := passed + 1 else failed := failed + 1
+  -- D4. Negative control: ptrFields=2 — loading at +0x18 (beyond 2 ptr fields) is SECRET scalar; deref MUST FAIL!
+  let ptrFieldsLeakBytes := ByteArray.mk #[
+    0x48, 0x8b, 0x47, 0x18, -- mov 0x18(%rdi), %rax (beyond ptrFields=2 -> secret!)
+    0x48, 0x8b, 0x00,       -- mov (%rax), %rax     (secret-addr!)
+    0xc3
+  ]
+  if ← runSailCtrl "sail/x86_ptr_fields_leak_fail"
+      { symbol := "ptr_fields_leak", entryPc := 0x1000#64,
+        secretObjRegs := [.rdi], secretObjPtrFields := [2] }
+      ptrFieldsLeakBytes false ["secret-addr"] then passed := passed + 1 else failed := failed + 1
+  -- D5. Positive: btq on public callee-saved regs sets CF afresh after a call, so jae is CLEAN!
+  let btqCleanBytes := ByteArray.mk #[
+    0xe8, 0xfb, 0x0f, 0x00, 0x00, -- call 0x2000 (taints flagsTaint & cfTaint, preserves %rbx/%r12)
+    0x49, 0x0f, 0xa3, 0xdc,       -- btq %rbx, %r12 (both public -> cfTaint := pub)
+    0x73, 0x01,                   -- jae +1 (checks CF only -> clean!)
+    0x90,                         -- nop
+    0xc3                          -- ret
+  ]
+  if ← runSailCtrl "sail/x86_btq_cf_after_call_clean"
+      { symbol := "btq_clean", entryPc := 0x1000#64, pubRegs := [.rbx, .r12], secretRegs := [.rdi] }
+      btqCleanBytes true then passed := passed + 1 else failed := failed + 1
+  -- D6. Negative control: btq on secret operand -> jae MUST FAIL with secret-branch!
+  let btqSecretBytes := ByteArray.mk #[
+    0x48, 0x0f, 0xa3, 0xfa, -- btq %rdi, %rdx (%rdi secret -> cfTaint := sec)
+    0x73, 0x01,             -- jae +1
+    0x90,
+    0xc3
+  ]
+  if ← runSailCtrl "sail/x86_btq_secret_cf_fail"
+      { symbol := "btq_sec", entryPc := 0x1000#64, pubRegs := [.rdx], secretRegs := [.rdi] }
+      btqSecretBytes false ["secret-branch"] then passed := passed + 1 else failed := failed + 1
+  -- D7. Negative control: public btq after call does NOT clear ZF, so je MUST STILL FAIL!
+  let btqStaleZfBytes := ByteArray.mk #[
+    0xe8, 0xfb, 0x0f, 0x00, 0x00, -- call 0x2000 (taints flagsTaint & cfTaint, preserves %rbx/%r12)
+    0x49, 0x0f, 0xa3, 0xdc,       -- btq %rbx, %r12 (clears cfTaint only; flagsTaint stays sec!)
+    0x74, 0x01,                   -- je +1 (checks ZF -> secret-branch!)
+    0x90,
+    0xc3
+  ]
+  if ← runSailCtrl "sail/x86_btq_stale_zf_fail"
+      { symbol := "btq_stale_zf", entryPc := 0x1000#64, pubRegs := [.rbx, .r12], secretRegs := [.rdi] }
+      btqStaleZfBytes false ["secret-branch"] then passed := passed + 1 else failed := failed + 1
+  return (passed, failed)
+
+/-! ## Raw-Byte ARM64 Mach-O & ICF Folding Self-Tests (Issue #10) -/
+
+private def pushFixed16 (bs : ByteArray) (s : String) : ByteArray :=
+  let raw := s.toList.take 16
+  let b1 := raw.foldl (fun acc c => acc.push (UInt8.ofNat c.toNat)) bs
+  pushZeros b1 (16 - raw.length)
+
+private def pushWordsLE (bs : ByteArray) (ws : List Nat) : ByteArray :=
+  ws.foldl pushU32LE bs
+
+/-- Build a minimal linked 64-bit ARM64 Mach-O executable (`MH_EXECUTE`) containing
+    `__TEXT,__text`, `__TEXT,__stubs` (`_free`), `LC_SYMTAB` (including ICF-folded
+    alias pairs at identical addresses), and `LC_DYSYMTAB`, with real AArch64 machine words. -/
+private def mkSyntheticMachO64Arm64Exec : ByteArray :=
+  let textAddr : Nat := 0x100004000
+  -- fn0 (+0x00, 20 B): _bc_arm64_ct_select (sbfx, and, bic, orr, ret)
+  let w0 : List Nat := [0x93400008, 0x8a010109, 0x8a280048, 0xaa080120, 0xd65f03c0]
+  -- fn1 (+0x14, 20 B): _bc_arm64_wipe_free (4x str xzr, [x0, #0..24]; b stub_free at +0x100)
+  -- At pc = textAddr + 0x24, stub_free = textAddr + 0x100 => delta = +0xdc = 55 * 4 => b = 0x14000037
+  let w1 : List Nat := [0xf900001f, 0xf900041f, 0xf900081f, 0xf9000c1f, 0x14000037]
+  -- fn2 (+0x28, 32 B): _bc_arm64_mut_branch (ldr x8,[x0]; ldr x9,[x1]; cmp x8,x9; b.ne +12; movz x0,#1; ret; movz x0,#0; ret)
+  let w2 : List Nat := [0xf9400008, 0xf9400029, 0xeb09011f, 0x54000061, 0xd2800020, 0xd65f03c0, 0xd2800000, 0xd65f03c0]
+  -- fn3 (+0x48, 8 B): _bc_arm64_mut_udiv (udiv x0, x0, x1; ret)
+  let w3 : List Nat := [0x9ac10800, 0xd65f03c0]
+  -- fn4 (+0x50, 8 B): _bc_arm64_mut_ldadd (ldadd x1, x2, [x0]; ret)
+  let w4 : List Nat := [0xf8210002, 0xd65f03c0]
+  -- fn5 (+0x58, 16 B): _bc_arm64_mut_spill (sub sp, sp, #16; str x0, [sp]; add sp, sp, #16; ret)
+  let w5 : List Nat := [0xd10043ff, 0xf90003e0, 0x910043ff, 0xd65f03c0]
+  -- fn6 (+0x68, 8 B): ICF-folded CLEAN pair (_bc_icf_clean_a & _bc_icf_clean_b at same addr): eor x0, x0, x1; ret
+  let w6 : List Nat := [0xca010000, 0xd65f03c0]
+  -- fn7 (+0x70, 12 B): ICF-folded LEAKY pair (_bc_icf_leak_a & _bc_icf_leak_b at same addr): cbz x1, +8; eor x0, x0, x0; ret
+  let w7 : List Nat := [0xb4000041, 0xca000000, 0xd65f03c0]
+  -- fn8 (+0x7c, 16 B): _bc_arm64_mut_scvtf_fcmp (scvtf d0, x0; fcmp d0, #0.0; b.eq +8; ret) — MUST FAIL CLOSED!
+  let w8 : List Nat := [0x9e620000, 0x1e602008, 0x54000040, 0xd65f03c0]
+  -- fn9 (+0x8c, 8 B): _bc_arm64_mut_prfm_sec (prfm pldl1keep, [x0, x1]; ret) — MUST FAIL (secret-addr + unmodelled)!
+  let w9 : List Nat := [0xf8a16800, 0xd65f03c0]
+  let codeBytes0 := pushWordsLE ByteArray.empty (w0 ++ w1 ++ w2 ++ w3 ++ w4 ++ w5 ++ w6 ++ w7 ++ w8 ++ w9)
+  -- Pad __text to 0x100 bytes so __stubs starts cleanly at textAddr + 0x100
+  let textPad := 0x100 - codeBytes0.size
+  let textBytes := pushZeros codeBytes0 textPad
+  let stubAddr := textAddr + 0x100
+  let stubBytes := pushWordsLE ByteArray.empty [0xd503201f, 0xd503201f, 0xd65f03c0] -- 12 B stub
+  -- Layout:
+  --   0..32     : mach_header_64 (ncmds=3)
+  --   32..264   : LC_SEGMENT_64 (72 + 2*80 = 232 B)
+  --   264..288  : LC_SYMTAB (24 B)
+  --   288..368  : LC_DYSYMTAB (80 B)
+  --   368..624  : __text (256 B)
+  --   624..636  : __stubs (12 B)
+  --   636..640  : pad (4 B)
+  --   640..     : nlist_64 table (11 symbols * 16 = 176 B)
+  --   816..820  : indirect sym table (1 * 4 = 4 B)
+  --   820..     : string table
+  let segCmdSize := 72 + 2 * 80
+  let sizeofcmds := segCmdSize + 24 + 80
+  let textOff := 32 + sizeofcmds
+  let stubOff := textOff + textBytes.size
+  let symOff := stubOff + stubBytes.size + 4
+  let syms : List (String × Nat × Nat × Nat) := [
+    -- (name, n_type, n_sect, n_value)
+    ("_free",               0x01, 0, 0), -- idx 0: undefined external for __stubs
+    ("_bc_arm64_ct_select", 0x0f, 1, textAddr + 0x00),
+    ("_bc_arm64_wipe_free", 0x0f, 1, textAddr + 0x14),
+    ("_bc_arm64_mut_branch",0x0f, 1, textAddr + 0x28),
+    ("_bc_arm64_mut_udiv",  0x0f, 1, textAddr + 0x48),
+    ("_bc_arm64_mut_ldadd", 0x0f, 1, textAddr + 0x50),
+    ("_bc_arm64_mut_spill", 0x0f, 1, textAddr + 0x58),
+    ("_bc_icf_clean_a",     0x0f, 1, textAddr + 0x68),
+    ("_bc_icf_clean_b",     0x0f, 1, textAddr + 0x68), -- ICF alias at EXACT same address!
+    ("_bc_icf_leak_a",           0x0f, 1, textAddr + 0x70),
+    ("_bc_icf_leak_b",           0x0f, 1, textAddr + 0x70), -- ICF alias at EXACT same address!
+    ("_bc_arm64_mut_scvtf_fcmp", 0x0f, 1, textAddr + 0x7c),
+    ("_bc_arm64_mut_prfm_sec",   0x0f, 1, textAddr + 0x8c)
+  ]
+  let (strtab, strOffsets) := syms.foldl (fun (acc : ByteArray × List Nat) entry =>
+    let off := acc.1.size
+    let next := (pushAscii acc.1 entry.1).push 0
+    (next, acc.2 ++ [off])) (ByteArray.mk #[0], [])
+  let indOff := symOff + syms.length * 16
+  let strOff := indOff + 4
+  let b := mkSyntheticMachO64Header 0x0100000c 2 3 sizeofcmds
+  -- LC_SEGMENT_64 (__TEXT)
+  let b := pushU32LE b 0x19
+  let b := pushU32LE b segCmdSize
+  let b := pushFixed16 b "__TEXT"
+  let b := pushU64LE b textAddr -- vmaddr
+  let b := pushU64LE b 0x4000   -- vmsize
+  let b := pushU64LE b 0        -- fileoff
+  let b := pushU64LE b 0x1000   -- filesize
+  let b := pushU32LE b 7        -- maxprot
+  let b := pushU32LE b 5        -- initprot
+  let b := pushU32LE b 2        -- nsects
+  let b := pushU32LE b 0        -- flags
+  -- Section 1: __text
+  let b := pushFixed16 b "__text"
+  let b := pushFixed16 b "__TEXT"
+  let b := pushU64LE b textAddr
+  let b := pushU64LE b textBytes.size
+  let b := pushU32LE b textOff
+  let b := pushU32LE b 2
+  let b := pushU32LE b 0
+  let b := pushU32LE b 0
+  let b := pushU32LE b 0x80000400 -- S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+  let b := pushU32LE b 0
+  let b := pushU32LE b 0
+  let b := pushU32LE b 0
+  -- Section 2: __stubs
+  let b := pushFixed16 b "__stubs"
+  let b := pushFixed16 b "__TEXT"
+  let b := pushU64LE b stubAddr
+  let b := pushU64LE b stubBytes.size
+  let b := pushU32LE b stubOff
+  let b := pushU32LE b 2
+  let b := pushU32LE b 0
+  let b := pushU32LE b 0
+  let b := pushU32LE b 0x80000408 -- S_SYMBOL_STUBS
+  let b := pushU32LE b 0          -- indirectStart
+  let b := pushU32LE b 12         -- stride
+  let b := pushU32LE b 0
+  -- LC_SYMTAB
+  let b := pushU32LE b 0x02
+  let b := pushU32LE b 24
+  let b := pushU32LE b symOff
+  let b := pushU32LE b syms.length
+  let b := pushU32LE b strOff
+  let b := pushU32LE b strtab.size
+  -- LC_DYSYMTAB
+  let b := pushU32LE b 0x0b
+  let b := pushU32LE b 80
+  let b := pushZeros b 48
+  let b := pushU32LE b indOff
+  let b := pushU32LE b 1
+  let b := pushZeros b 16
+  -- Section payloads + padding
+  let b := b ++ textBytes ++ stubBytes ++ pushZeros ByteArray.empty 4
+  -- nlist_64 entries
+  let b := (syms.zip strOffsets).foldl (fun acc ((_, nType, nSect, nVal), sOff) =>
+    let a := pushU32LE acc sOff
+    let a := a.push (UInt8.ofNat nType)
+    let a := a.push (UInt8.ofNat nSect)
+    let a := pushU16LE a 0
+    pushU64LE a nVal) b
+  -- Indirect symbol table: stub 0 -> symIdx 0 ("_free")
+  let b := pushU32LE b 0
+  b ++ strtab
+
+private def hasIcfRegRoleConflict (isa : Isa) (aliases : List SymbolSpec) : Bool :=
+  aliases.any fun s1 =>
+    s1.objShapes.any fun o =>
+      let no := isa.normalizeReg o.reg
+      aliases.any fun s2 => s2.secretRegs.any (fun r => isa.normalizeReg r == no)
+
+private def mergeAuditReports (primary : SymbolSpec) (reps : List AuditReport) : AuditReport :=
+  match reps with
+  | [] => {
+      symbol := primary.symbol, isa := .arm64, tier := primary.tier, instrCount := 0,
+      secretBranches := 0, secretAddrs := 0, secretShiftCounts := 0, nonDoitOps := [],
+      secretSpillStores := 0, liveSecretSlotsAtCall := 0, unwipedSecretSlotsAtRet := 0,
+      zeroStoresBeforeFree := 0, expectWipeBytes := primary.expectWipeBytes,
+      assertCalls := [], outlinedCalls := [], violations := []
+    }
+  | r0 :: rest =>
+    rest.foldl (fun acc r =>
+      let newViols := r.violations.filter (fun v => !acc.violations.contains v)
+      {
+        acc with
+        secretBranches := acc.secretBranches + r.secretBranches
+        secretAddrs := acc.secretAddrs + r.secretAddrs
+        secretShiftCounts := acc.secretShiftCounts + r.secretShiftCounts
+        nonDoitOps := acc.nonDoitOps ++ r.nonDoitOps
+        secretSpillStores := acc.secretSpillStores + r.secretSpillStores
+        liveSecretSlotsAtCall := max acc.liveSecretSlotsAtCall r.liveSecretSlotsAtCall
+        unwipedSecretSlotsAtRet := max acc.unwipedSecretSlotsAtRet r.unwipedSecretSlotsAtRet
+        zeroStoresBeforeFree := min acc.zeroStoresBeforeFree r.zeroStoresBeforeFree
+        assertCalls := acc.assertCalls ++ r.assertCalls
+        outlinedCalls := acc.outlinedCalls ++ r.outlinedCalls
+        violations := acc.violations ++ newViols
+      }) r0
+
+/-- Audit one ARM64 `FnIR` under ICF-folded alias specs soundly: always audits under the
+    union of all aliased specs (`mergeIcfSpecs`), and when two aliases assign conflicting
+    scalar-vs-object roles to the same register, also audits under each alias individually
+    and requires ALL to pass. -/
+private def auditArm64WithIcf (spec : SymbolSpec) (aliases : List SymbolSpec)
+    (fn : FnIR) (secretObjRetTargets : List String := []) : AuditReport :=
+  let effective := mergeIcfSpecs .arm64 spec.symbol aliases
+  let rMerged := auditFn .arm64 effective fn secretObjRetTargets
+  if aliases.length > 1 && hasIcfRegRoleConflict .arm64 aliases then
+    let extra := aliases.map (fun a => auditFn .arm64 { a with symbol := spec.symbol } fn secretObjRetTargets)
+    mergeAuditReports spec (rMerged :: extra)
+  else
+    rMerged
+
+private def runMachOArm64SelfTests : IO (Nat × Nat) := do
+  let mut passed : Nat := 0
+  let mut failed : Nat := 0
+  match parseMachO64Arm64 (mkSyntheticMachO64Header 0x0100000c 1 0 0) with
+  | .error e =>
+    if (e.splitOn "MH_OBJECT").length > 1 then
+      IO.println s!"  [PASS] {padRight "arm64_raw/refuse_mh_object" 34} REFUSED — {e}"
+      passed := passed + 1
+    else
+      IO.println s!"  [FAIL] {padRight "arm64_raw/refuse_mh_object" 34} unexpected error: {e}"
+      failed := failed + 1
+  | .ok _ =>
+    IO.println s!"  [FAIL] {padRight "arm64_raw/refuse_mh_object" 34} unexpectedly accepted MH_OBJECT"
+    failed := failed + 1
+  match parseMachO64Arm64 mkSyntheticMachO64Arm64Exec with
+  | .error e =>
+    IO.println s!"  [FAIL] {padRight "arm64_raw/parse_macho64" 34} parseMachO64Arm64 failed: {e}"
+    failed := failed + 1
+  | .ok img =>
+    let runCase (name : String) (spec : SymbolSpec) (aliases : List SymbolSpec)
+        (expectClean : Bool) (expectedKinds : List String := []) : IO Bool := do
+      match img.decodeSymbol spec.symbol with
+      | .error e =>
+        IO.println s!"  [FAIL] {padRight name 34} decode failed: {e}"
+        return false
+      | .ok (_, fn) =>
+        let rep := auditArm64WithIcf spec aliases fn
+        let ok :=
+          if expectClean then rep.isClean
+          else !rep.isClean && expectedKinds.all (fun k => rep.findingKinds.contains k)
+        if ok then
+          let tag := if rep.isClean then s!"CLEAN ({rep.instrCount} insns)" else s!"CAUGHT {rep.findingKinds}"
+          IO.println s!"  [PASS] {padRight name 34} {tag}"
+          return true
+        else
+          IO.println s!"  [FAIL] {padRight name 34} clean={rep.isClean} kinds={rep.findingKinds} viols={repr rep.violations}"
+          return false
+    let sCtSelect : SymbolSpec := { symbol := "bc_arm64_ct_select", secretRegs := ["x0", "x1", "x2"] }
+    let sWipeFree : SymbolSpec := { symbol := "bc_arm64_wipe_free", objShapes := [{ reg := "x0" }], expectWipeBytes := 32 }
+    let sMutBranch : SymbolSpec := { symbol := "bc_arm64_mut_branch", objShapes := [{ reg := "x0" }, { reg := "x1" }] }
+    let sMutUdiv : SymbolSpec := { symbol := "bc_arm64_mut_udiv", secretRegs := ["x0", "x1"] }
+    let sMutLdadd : SymbolSpec := { symbol := "bc_arm64_mut_ldadd", objShapes := [{ reg := "x0" }], pubRegs := ["x1"] }
+    let sMutSpill : SymbolSpec := { symbol := "bc_arm64_mut_spill", secretRegs := ["x0"] }
+    let sIcfCleanA : SymbolSpec := { symbol := "bc_icf_clean_a", secretRegs := ["x0"], pubRegs := ["x1"] }
+    let sIcfCleanB : SymbolSpec := { symbol := "bc_icf_clean_b", pubRegs := ["x0"], secretRegs := ["x1"] }
+    let sIcfLeakA : SymbolSpec := { symbol := "bc_icf_leak_a", secretRegs := ["x0"], pubRegs := ["x1"] }
+    let sIcfLeakB : SymbolSpec := { symbol := "bc_icf_leak_b", pubRegs := ["x0"], secretRegs := ["x1"] }
+    let sMutScvtfFcmp : SymbolSpec := { symbol := "bc_arm64_mut_scvtf_fcmp", secretRegs := ["x0"] }
+    let sMutPrfmSec : SymbolSpec := { symbol := "bc_arm64_mut_prfm_sec", objShapes := [{ reg := "x0" }], secretRegs := ["x1"] }
+    let cases : List (String × SymbolSpec × List SymbolSpec × Bool × List String) := [
+      ("arm64_raw/clean_ct_select",      sCtSelect,     [sCtSelect],              true,  []),
+      ("arm64_raw/clean_wipe_free",      sWipeFree,     [sWipeFree],              true,  []),
+      ("arm64_raw/mut_secret_branch",    sMutBranch,    [sMutBranch],             false, ["secret-branch"]),
+      ("arm64_raw/mut_non_dit_udiv",     sMutUdiv,      [sMutUdiv],               false, ["non-doit"]),
+      ("arm64_raw/mut_non_dit_ldadd",    sMutLdadd,     [sMutLdadd],              false, ["non-doit"]),
+      ("arm64_raw/mut_unwiped_spill",    sMutSpill,     [sMutSpill],              false, ["unwiped-stack-spill"]),
+      ("arm64_raw/icf_folded_clean",     sIcfCleanA,    [sIcfCleanA, sIcfCleanB], true,  []),
+      ("arm64_raw/icf_folded_leak",      sIcfLeakA,     [sIcfLeakA, sIcfLeakB],   false, ["secret-branch"]),
+      ("arm64_raw/mut_scvtf_fcmp_fail",  sMutScvtfFcmp, [sMutScvtfFcmp],          false, ["unmodelled-instruction"]),
+      ("arm64_raw/mut_secret_prfm_fail", sMutPrfmSec,   [sMutPrfmSec],            false, ["secret-addr", "unmodelled-instruction"])
+    ]
+    for (nm, sp, als, expClean, expKinds) in cases do
+      if ← runCase nm sp als expClean expKinds then passed := passed + 1 else failed := failed + 1
   return (passed, failed)
 
 private def runSelfTest : IO UInt32 := do
@@ -2132,6 +2541,11 @@ private def runSelfTest : IO UInt32 := do
   passed := passed + sp
   failed := failed + sf
 
+  -- 6. Raw-byte ARM64 Mach-O decoder + ICF folding union (zero objdump)
+  let (mp, mf) ← runMachOArm64SelfTests
+  passed := passed + mp
+  failed := failed + mf
+
   IO.println "--------------------------------------------------------------------------------"
   IO.println s!"Summary: {passed} passed, {failed} failed (total {passed + failed})"
   return if failed == 0 then 0 else 1
@@ -2183,6 +2597,73 @@ private def runObjdump (binaryPath : String) : IO (Except String String) := do
     | some (code, _, stderr) => return .error s!"llvm-objdump -d failed (exit {code}): {stderr}"
     | none => return .error "neither `objdump` nor `llvm-objdump` was found on PATH"
 
+private def runSailAuditMachOArm64 (opts : AuditCliOpts) (manifestPath binaryPath : String)
+    (manifestText : String) (binaryBytes : ByteArray) : IO UInt32 := do
+  let img ← match parseMachO64Arm64 binaryBytes with
+    | .ok i    => pure i
+    | .error e =>
+      IO.eprintln s!"error: {binaryPath}: {e}"
+      return 1
+  let manifest ← match parseManifest manifestText .arm64 with
+    | .ok m    => pure m
+    | .error e =>
+      IO.eprintln s!"error: failed to parse manifest '{manifestPath}': {e}"
+      return 1
+
+  IO.println s!"lean-bincheck sail-audit (raw Mach-O ARM64, zero objdump) | binary={binaryPath} | manifest={manifestPath}"
+  IO.println "------------------------------------------------------------------------------------------------------------"
+  IO.println s!"{padRight "SYMBOL" 28} {padRight "TIER" 11} {padRight "INSN" 6} {padRight "VERDICT" 8} {padRight "STATUS" 18} DETAILS"
+  IO.println "------------------------------------------------------------------------------------------------------------"
+
+  let mut anyFailure := false
+  let mut cleanCount : Nat := 0
+  let mut failCount : Nat := 0
+  let mut jsonReports : List JsonVal := []
+  let manifestObjRetSyms := (manifest.symbols.filter (fun s => s.expectClean && s.retIsObjPtr)).map (·.symbol)
+  let resolvedSyms : List (SymbolSpec × Option Nat) :=
+    manifest.symbols.map (fun s => (s, img.resolveSymbolAddr? s.symbol))
+
+  for spec in manifest.symbols do
+    let (rep, icfNames) : AuditReport × List String :=
+      match img.decodeSymbol spec.symbol with
+      | .error e =>
+        let kind := if (e.splitOn "not found").length > 1 then "symbol-not-found" else "decode-error"
+        ({
+          symbol := spec.symbol, isa := .arm64, tier := spec.tier, instrCount := 0,
+          secretBranches := 0, secretAddrs := 0, secretShiftCounts := 0, nonDoitOps := [],
+          secretSpillStores := 0, liveSecretSlotsAtCall := 0, unwipedSecretSlotsAtRet := 0,
+          zeroStoresBeforeFree := 0, expectWipeBytes := spec.expectWipeBytes,
+          assertCalls := [], outlinedCalls := [],
+          violations := [{ kind, addr := 0, mnemonic := "", detail := e }]
+        }, [])
+      | .ok (addr, fn) =>
+        let aliases := resolvedSyms.filterMap (fun (s, a?) => if a? == some addr then some s else none)
+        let icfOthers := (aliases.map (·.symbol)).filter (· != spec.symbol)
+        (auditArm64WithIcf spec aliases fn manifestObjRetSyms, icfOthers)
+    if rep.isClean then cleanCount := cleanCount + 1 else failCount := failCount + 1
+    let (ok, status) := checkExpectation opts.strict spec rep
+    if !ok then anyFailure := true
+    let verdict := if rep.isClean then "CLEAN" else "FAIL"
+    let icfTag := if icfNames.isEmpty then "" else s!" [ICF-union: {String.intercalate ", " icfNames}]"
+    IO.println s!"{padRight spec.symbol 28} {padRight spec.tier.toString 11} {padRight (toString rep.instrCount) 6} {padRight verdict 8} {padRight status 18} {summarizeReport spec rep}{icfTag}"
+    jsonReports := jsonReports ++ [reportToJson spec rep]
+
+  IO.println "------------------------------------------------------------------------------------------------------------"
+  IO.println s!"Audited {manifest.symbols.length} symbol(s) [raw-macho-arm64, zero objdump]: {cleanCount} CLEAN, {failCount} FAIL | overall: {if anyFailure then "FAILED" else "PASSED"}"
+
+  if let some outPath := opts.jsonOut then
+    let doc : JsonVal := .jObj [
+      ("engine", .jStr "raw-macho-arm64"),
+      ("isa", .jStr "arm64"),
+      ("binary", .jStr binaryPath),
+      ("manifest", .jStr manifestPath),
+      ("passed", .jBool (!anyFailure)),
+      ("results", .jArr jsonReports)
+    ]
+    IO.FS.writeFile outPath (doc.render ++ "\n")
+
+  return if anyFailure then 1 else 0
+
 private def runSailAuditOpts (opts : AuditCliOpts) : IO UInt32 := do
   let some manifestPath := opts.manifestPath
     | IO.eprintln "error: missing required --manifest <path>"
@@ -2190,9 +2671,6 @@ private def runSailAuditOpts (opts : AuditCliOpts) : IO UInt32 := do
   let some binaryPath := opts.binaryPath
     | IO.eprintln "error: missing required --binary <path>"
       return 1
-  if opts.isaOverride == some .arm64 then
-    IO.eprintln "error: --sail currently supports x86-64 ELF64 only (ARM64/Mach-O Sail is TODO)"
-    return 1
   let manifestText ← IO.FS.readFile manifestPath
   let binaryBytes ←
     try
@@ -2200,6 +2678,19 @@ private def runSailAuditOpts (opts : AuditCliOpts) : IO UInt32 := do
     catch e =>
       IO.eprintln s!"error: failed to read binary '{binaryPath}': {e}"
       return 1
+  let binInfo ← match inspectBinary binaryBytes with
+    | .ok info => pure info
+    | .error e =>
+      IO.eprintln s!"error: {binaryPath}: {e}"
+      return 1
+  if binInfo.format == .machO64 && binInfo.isa? == some .arm64 then
+    if opts.isaOverride == some .x86_64 then
+      IO.eprintln s!"error: --isa x86_64 does not match ARM64 Mach-O binary '{binaryPath}'"
+      return 1
+    return ← runSailAuditMachOArm64 opts manifestPath binaryPath manifestText binaryBytes
+  if opts.isaOverride == some .arm64 then
+    IO.eprintln s!"error: --isa arm64 does not match binary '{binaryPath}' (expected 64-bit ARM64 Mach-O)"
+    return 1
   let img ← match parseElf64X86 binaryBytes with
     | .ok i    => pure i
     | .error e =>
@@ -2221,6 +2712,11 @@ private def runSailAuditOpts (opts : AuditCliOpts) : IO UInt32 := do
   let mut failCount : Nat := 0
   let mut jsonReports : List JsonVal := []
   let manifestCleanSyms := (manifest.symbols.filter (·.expectClean)).map (·.symbol)
+  let manifestObjRetSyms := (manifest.symbols.filter (fun s => s.expectClean && s.retIsObjPtr)).map (·.symbol)
+  let resolvedElfSyms : List (SymbolSpec × Option Nat) :=
+    manifest.symbols.map (fun s =>
+      let a? := match img.decodeSymbol s.symbol with | .ok (pc, _) => some pc.toNat | .error _ => none
+      (s, a?))
 
   for spec in manifest.symbols do
     let (rep, pfp, ops, pats) : (AuditReport × Bool × List String × List String) :=
@@ -2237,7 +2733,9 @@ private def runSailAuditOpts (opts : AuditCliOpts) : IO UInt32 := do
         }, false, [], [])
       | .ok (entryPc, insns) =>
         let (ops, pats) := extractSailFingerprint insns
-        match buildSailConfigFromSpec img manifestCleanSyms spec entryPc with
+        let aliases := resolvedElfSyms.filterMap (fun (s, a?) => if a? == some entryPc.toNat then some s else none)
+        let effectiveSpec := mergeIcfSpecs .x86_64 spec.symbol aliases
+        match buildSailConfigFromSpec img manifestCleanSyms manifestObjRetSyms effectiveSpec entryPc with
         | .error e => ({
             symbol := spec.symbol, isa := .x86_64, tier := spec.tier, instrCount := insns.length,
             secretBranches := 0, secretAddrs := 0, secretShiftCounts := 0, nonDoitOps := [],
@@ -2248,7 +2746,27 @@ private def runSailAuditOpts (opts : AuditCliOpts) : IO UInt32 := do
           }, false, ops, pats)
         | .ok cfg =>
           let srep := analyzeSailFn cfg insns
-          (sailReportToAuditReport spec srep, srep.postFixpointVerified, ops, pats)
+          let baseRep := sailReportToAuditReport effectiveSpec srep
+          if aliases.length > 1 && hasIcfRegRoleConflict .x86_64 aliases then
+            let (extraReps, allPfp) := aliases.foldl (fun (accReps, accPfp) a =>
+              let aSpec := { a with symbol := spec.symbol }
+              match buildSailConfigFromSpec img manifestCleanSyms manifestObjRetSyms aSpec entryPc with
+              | .ok c =>
+                let sr := analyzeSailFn c insns
+                (accReps ++ [sailReportToAuditReport aSpec sr], accPfp && sr.postFixpointVerified)
+              | .error e =>
+                let errRep : AuditReport := {
+                  symbol := spec.symbol, isa := .x86_64, tier := spec.tier, instrCount := insns.length,
+                  secretBranches := 0, secretAddrs := 0, secretShiftCounts := 0, nonDoitOps := [],
+                  secretSpillStores := 0, liveSecretSlotsAtCall := 0, unwipedSecretSlotsAtRet := 0,
+                  zeroStoresBeforeFree := 0, expectWipeBytes := spec.expectWipeBytes,
+                  assertCalls := [], outlinedCalls := [],
+                  violations := [{ kind := "config-error", addr := entryPc.toNat, mnemonic := "", detail := e }]
+                }
+                (accReps ++ [errRep], false)) ([baseRep], srep.postFixpointVerified)
+            (mergeAuditReports spec extraReps, allPfp, ops, pats)
+          else
+            (baseRep, srep.postFixpointVerified, ops, pats)
     if rep.isClean then cleanCount := cleanCount + 1 else failCount := failCount + 1
     let (ok, status) := checkExpectation opts.strict spec rep
     if !ok then anyFailure := true
@@ -2322,10 +2840,36 @@ private def runAudit (args : List String) : IO UInt32 := do
   let mut failCount : Nat := 0
   let mut jsonReports : List JsonVal := []
 
+  let manifestObjRetSyms := (manifest.symbols.filter (fun s => s.expectClean && s.retIsObjPtr)).map (·.symbol)
+  let resolveSymAddr (nm : String) : Option Nat :=
+    let stripU (s : String) : String := if s.startsWith "_" then (s.drop 1).toString else s
+    match binInfo.symAddrs.find? (fun p => p.1 == nm || p.1 == "_" ++ nm || stripU p.1 == stripU nm) with
+    | some (_, a) => some a
+    | none => (findSymbolFn fns nm).bind (fun fn => fn.instrs.head?.map Instr.addr)
+  let resolvedAuditSyms := manifest.symbols.map (fun s => (s, resolveSymAddr s.symbol))
+  let findFnWithIcf (nm : String) : Option FnIR :=
+    match findSymbolFn fns nm with
+    | some fn => some fn
+    | none =>
+      match resolveSymAddr nm with
+      | some addr => fns.find? (fun fn => fn.instrs.head?.map Instr.addr == some addr)
+      | none      => none
+
   for spec in manifest.symbols do
     let rep : AuditReport :=
-      match findSymbolFn fns spec.symbol with
-      | some fn => auditFn isa spec fn
+      match findFnWithIcf spec.symbol with
+      | some fn =>
+        let fnAddr? := fn.instrs.head?.map Instr.addr
+        let aliases : List SymbolSpec := match fnAddr? with
+          | some addr => resolvedAuditSyms.filterMap (fun (s, a?) => if a? == some addr then some s else none)
+          | none      => [spec]
+        let effective := mergeIcfSpecs isa spec.symbol aliases
+        let rMerged := auditFn isa effective fn manifestObjRetSyms
+        if aliases.length > 1 && hasIcfRegRoleConflict isa aliases then
+          let extra := aliases.map (fun a => auditFn isa { a with symbol := spec.symbol } fn manifestObjRetSyms)
+          mergeAuditReports spec (rMerged :: extra)
+        else
+          rMerged
       | none => {
           symbol := spec.symbol, isa, tier := spec.tier, instrCount := 0,
           secretBranches := 0, secretAddrs := 0, secretShiftCounts := 0, nonDoitOps := [],
