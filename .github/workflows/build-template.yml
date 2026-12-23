@@ -58,7 +58,7 @@ jobs:
         with:
           summarize: false
       - name: Install MSYS2
-        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         with:
           msystem: clang64
           # without the update, packages are installed in the versions of the possibly outdated MSYS2
