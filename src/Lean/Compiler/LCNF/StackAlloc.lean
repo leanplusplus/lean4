@@ -797,9 +797,11 @@ partial def collectStackLocalCtors (sccNames : NameSet) (decl : Decl .impure)
         break
   return promoted
 where
-  /-- Return `true` iff `p` is strictly read-only (`sproj`/`uproj` or `@&` borrowed calls,
-      never escaped, never `inc`'d, never passed to `jmp`) inside `c`. -/
-  isSafeScalarJpParam (sccNames : NameSet) (p : FVarId) (c : Code .impure) : CompilerM Bool := do
+  /-- Return `true` iff `p` is strictly read-only (`sproj`/`uproj`, `@&` borrowed calls,
+      or forwarding to a safe parameter of an already-verified non-looping `jp` in `roJpParams`;
+      never escaped, never `inc`'d) inside `c`. -/
+  isSafeScalarJpParam (sccNames : NameSet) (roJpParams : Std.HashMap FVarId (Array Nat))
+      (p : FVarId) (c : Code .impure) : CompilerM Bool := do
     match c with
     | .let ld k =>
       let ok ← match ld.value with
@@ -815,30 +817,36 @@ where
         | .fvar f args | .reuse f _ _ args => pure (f != p && !args.any (· == .fvar p))
         | .reset _ y | .isShared y | .box _ y | .unbox y => pure (y != p)
       if !ok then return false
-      isSafeScalarJpParam sccNames p k
+      isSafeScalarJpParam sccNames roJpParams p k
     | .jp jd k =>
       if jd.params.any (·.fvarId == p) then return false
-      if !(← isSafeScalarJpParam sccNames p jd.value) then return false
-      isSafeScalarJpParam sccNames p k
-    | .jmp _ args => return !args.any (· == .fvar p)
+      if !(← isSafeScalarJpParam sccNames roJpParams p jd.value) then return false
+      isSafeScalarJpParam sccNames roJpParams p k
+    | .jmp j args =>
+      let safeIdxs := roJpParams[j]?.getD #[]
+      return Id.run do
+        for h : i in 0...args.size do
+          if args[i] == .fvar p && !safeIdxs.contains i then
+            return false
+        return true
     | .cases cs =>
       if cs.discr == p then return false
       for alt in cs.alts do
-        if !(← isSafeScalarJpParam sccNames p alt.getCode) then return false
+        if !(← isSafeScalarJpParam sccNames roJpParams p alt.getCode) then return false
       return true
     | .oset x _ y k =>
       if x == p || y == .fvar p then return false
-      isSafeScalarJpParam sccNames p k
+      isSafeScalarJpParam sccNames roJpParams p k
     | .uset x _ y k | .sset x _ _ y _ k =>
       if x == p || y == p then return false
-      isSafeScalarJpParam sccNames p k
+      isSafeScalarJpParam sccNames roJpParams p k
     | .setTag x _ k | .inc x _ _ _ k =>
       if x == p then return false
-      isSafeScalarJpParam sccNames p k
+      isSafeScalarJpParam sccNames roJpParams p k
     | .dec x n _ _ _ k =>
       if x == p && n != 1 then return false
-      isSafeScalarJpParam sccNames p k
-    | .del _ k => isSafeScalarJpParam sccNames p k
+      isSafeScalarJpParam sccNames roJpParams p k
+    | .del _ k => isSafeScalarJpParam sccNames roJpParams p k
     | .return r => return r != p
     | .unreach _ => return true
 
@@ -853,7 +861,7 @@ where
         for h : i in 0...jd.params.size do
           let p := jd.params[i]
           if p.type.isObj then
-            if ← isSafeScalarJpParam sccNames p.fvarId jd.value then
+            if ← isSafeScalarJpParam sccNames acc p.fvarId jd.value then
               safeIdxs := safeIdxs.push i
         if !safeIdxs.isEmpty then
           acc := acc.insert jd.fvarId safeIdxs
