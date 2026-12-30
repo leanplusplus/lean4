@@ -81,7 +81,19 @@ assert "goto _start;" in p_body, f"missing goto _start in {p_fn}"
 for bad in ("lean_box_uint", "lean_apply_"):
     assert bad not in p_body, f"{p_fn}: unexpected `{bad}`:\n{p_body}"
 
-# 5. Confirm A/B toggle: `nestedWhileBase` (`compiler.scalarizeLoops := false`) was NOT scalarized.
+# 5. Issue #3 (`sliceJpLoopOpt`): `MiniSlice` across non-looping `jp` inside `while` loop must have
+#    `LEAN_STACK_CTOR` and 0 `lean_alloc_ctor` / 0 `lean_box_uint*`.
+slice_jp_helpers = re.findall(
+    r"(static|LEAN_EXPORT)\s+[^\n;{}]*\b(l_\w*sliceJpLoopOpt\w*___scalar___redArg___(?:sroa|unbox))\s*\([^)]*\)\s*\{", c_src
+)
+assert len(slice_jp_helpers) >= 1, f"expected >= 1 sliceJpLoopOpt ___scalar___redArg___(sroa|unbox), found {slice_jp_helpers}"
+for kind, fn in slice_jp_helpers:
+    sbody = extract_c_fn(c_src, fn, is_static=(kind == "static"))
+    assert "LEAN_STACK_CTOR(" in sbody, f"{fn}: expected LEAN_STACK_CTOR for MiniSlice across jp:\n{sbody}"
+    for bad in ("lean_alloc_ctor", "lean_box_uint", "lean_apply_"):
+        assert bad not in sbody, f"{fn}: unexpected `{bad}`:\n{sbody}"
+
+# 6. Confirm A/B toggle: `nestedWhileBase` (`compiler.scalarizeLoops := false`) was NOT scalarized.
 base_sroa = re.findall(r"(l_\w*nestedWhileBase\w*___scalar(?:___redArg)?___(?:sroa|unbox))", c_src)
 assert not base_sroa, f"nestedWhileBase should not be scalarized when option is false: {base_sroa}"
 base_lams = re.findall(r"(l_\w*nestedWhileBase\w*___lam__)", c_src)

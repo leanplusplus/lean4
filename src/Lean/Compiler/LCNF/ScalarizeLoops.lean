@@ -337,11 +337,63 @@ partial def ProdTree.toMonoExpr : ProdTree → Expr
   | .leaf ty => ty
   | .prod a b => mkApp2 (mkConst ``Prod) a.toMonoExpr b.toMonoExpr
 
-/-- Recognize a nested `Prod` type with `2 .. maxProdLeaves` leaves in mono LCNF. -/
+/-- Return `true` iff `ty` is a fixed-width unboxed scalar type in mono LCNF. -/
+def isScalarMonoType (ty : Expr) : Bool :=
+  match ty with
+  | .const name _ =>
+    name == ``UInt8 || name == ``UInt16 || name == ``UInt32 || name == ``UInt64 ||
+    name == ``USize || name == ``Bool || name == ``Float || name == ``Float32
+  | _ => false
+
+/-- Return `true` iff `ty` is a scalar or nested `Prod` of scalars (up to 8 leaves). -/
+partial def isScalarProdMonoType (ty : Expr) : Bool :=
+  let (ok, n) := go ty (true, 0)
+  ok && n >= 1 && n <= 8
+where
+  go (e : Expr) (st : Bool × Nat) : Bool × Nat :=
+    if !st.1 || st.2 > 8 then (false, st.2) else
+    match e with
+    | .app (.app (.const ``Prod _) a) b => go b (go a st)
+    | _ => if isScalarMonoType e then (true, st.2 + 1) else (false, st.2)
+
+/-- Extract `T` if `ty` is `Option T` where `T` is an integer/bool scalar or nested `Prod`
+    of integer/bool scalars (so a zero/false default is trivially constructible in mono LCNF). -/
+def isIntOrBoolScalarMonoType (ty : Expr) : Bool :=
+  match ty with
+  | .const name _ =>
+    name == ``UInt8 || name == ``UInt16 || name == ``UInt32 || name == ``UInt64 ||
+    name == ``USize || name == ``Bool
+  | _ => false
+
+partial def isIntOrBoolScalarProdMonoType (ty : Expr) : Bool :=
+  let (ok, n) := go ty (true, 0)
+  ok && n >= 1 && n <= 8
+where
+  go (e : Expr) (st : Bool × Nat) : Bool × Nat :=
+    if !st.1 || st.2 > 8 then (false, st.2) else
+    match e with
+    | .app (.app (.const ``Prod _) a) b => go b (go a st)
+    | _ => if isIntOrBoolScalarMonoType e then (true, st.2 + 1) else (false, st.2)
+
+def optionScalarInner? (ty : Expr) : Option Expr :=
+  match ty with
+  | .app (.const ``Option _) inner =>
+    if isIntOrBoolScalarProdMonoType inner then some inner else none
+  | _ => none
+
+/-- Return `true` iff `t` contains at least one fixed-width scalar leaf or an `Option` of
+    a scalar/scalar-`Prod` (early-return loop slot). Prevents scalarizing pure-heap `Prod`
+    accumulators like `Prod Nat (Array UInt8)`. -/
+partial def ProdTree.hasScalarOrOptionLeaf : ProdTree → Bool
+  | .leaf ty => isScalarMonoType ty || (optionScalarInner? ty).isSome
+  | .prod a b => a.hasScalarOrOptionLeaf || b.hasScalarOrOptionLeaf
+
+/-- Recognize a nested `Prod` type with `2 .. maxProdLeaves` leaves in mono LCNF
+    containing at least one scalar or scalar-`Option` leaf. -/
 partial def ProdTree.ofMonoType? (ty : Expr) : Option ProdTree :=
   let t := go ty
   let n := t.numLeaves
-  if n >= 2 && n <= maxProdLeaves then some t else none
+  if n >= 2 && n <= maxProdLeaves && t.hasScalarOrOptionLeaf then some t else none
 where
   go (e : Expr) : ProdTree :=
     match e with

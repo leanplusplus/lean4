@@ -3278,6 +3278,16 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
           let structName := shape.structName
           let (callerUnboxDecls, unboxByCallId, unboxVirtVars, unboxLeafReads, unboxKnownShared, unboxKnownErased, unboxOptionTags) :=
             packCallerUnbox uplan.callerCalls
+          if StackAlloc.hasStrictSelfTailCallsOnly decl.name decl.params.size code then
+            let extraLoopStack ← StackAlloc.collectTailLoopStackLocalCtors decl
+            if !extraLoopStack.isEmpty then
+              let bNames := collectBinderNamesMap code
+              for (fv, info) in extraLoopStack do
+                if !stackLocals.contains fv && !sroaVarLookup.contains fv && !sroaElidedBoxes.contains fv && !uplan.elidedLets.contains fv && !unboxVirtVars.contains fv then
+                  let bn := bNames.getD fv `stack_loop
+                  let sl : StackLocalInfo := { fvarId := fv, binderName := bn, ctorInfo := info }
+                  stackLocals := stackLocals.insert fv sl
+                  stackLocalOrder := stackLocalOrder.push sl
           -- 1. Emit `LEAN_EXPORT <structName> <baseName>___unbox(...)`
           emit "LEAN_EXPORT "; emit structName; emit " "; emit unboxFnName
           emitParamList
@@ -3347,6 +3357,18 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       let mut retSroaByCallId : Std.HashMap FVarId (Nat × String × StackAlloc.CallerReturnSroaCall) := {}
       let mut callerSroaDecls : Array (String × String) := #[]
       if !isSecret && scrubBytes?.isNone then
+        -- Promote per-iteration non-escaping ctors (including 0-obj scalar ctors across non-looping `jp`s)
+        -- inside the flat `goto _start;` loop frame.
+        if StackAlloc.hasStrictSelfTailCallsOnly decl.name decl.params.size code then
+          let extraLoopStack ← StackAlloc.collectTailLoopStackLocalCtors decl
+          if !extraLoopStack.isEmpty then
+            let bNames := collectBinderNamesMap code
+            for (fv, info) in extraLoopStack do
+              if !stackLocals.contains fv && !sroaVarLookup.contains fv && !sroaElidedBoxes.contains fv then
+                let bn := bNames.getD fv `stack_loop
+                let sl : StackLocalInfo := { fvarId := fv, binderName := bn, ctorInfo := info }
+                stackLocals := stackLocals.insert fv sl
+                stackLocalOrder := stackLocalOrder.push sl
         let ctxRead ← read
         let retPlanMap : Std.HashMap Name StackAlloc.ReturnSroaPlan :=
           ctxRead.localRetPlans.fold (init := {}) fun acc k (_, p) => acc.insert k p

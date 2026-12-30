@@ -25,6 +25,41 @@ tests reproducing all three idiomatic `SiloX86/Nat44.lean` `BaseIO` loop pattern
 @[noinline] def simTimeMs (tick : UInt32) : BaseIO UInt64 :=
   pure tick.toUInt64
 
+structure MiniSlice where
+  ptr : UInt64
+  len : UInt32
+
+@[noinline] def borrowMiniSlice (s : @& MiniSlice) : BaseIO UInt64 :=
+  pure (s.ptr + s.len.toUInt64)
+
+/-- Issue #3 regression: 0-obj-field scalar struct (`MiniSlice`, like `MutByteSlice`) created inside
+    a `while` loop, passed across a non-looping join point (`if len < 60`), and borrowed via `@&`:
+    must be promoted to `LEAN_STACK_CTOR` with 0 `lean_alloc_ctor`. -/
+@[export lean_test_loops_slice_jp_opt]
+def sliceJpLoopOpt (base : UInt64) (n : UInt32) : BaseIO UInt64 := do
+  let mut i : UInt32 := 0
+  let mut acc : UInt64 := 0
+  while i < n do
+    let rawLen : UInt32 := (← simRd32 (base + i.toUInt64)) &&& 127
+    let pktLen : UInt32 := if rawLen < 60 then 60 else rawLen
+    let s : MiniSlice := { ptr := base + i.toUInt64 * 16, len := pktLen }
+    if rawLen < 60 then
+      simWr32 (base + i.toUInt64) rawLen
+    let v ← borrowMiniSlice s
+    acc := acc + v
+    i := i + 1
+  return acc
+
+/-- Issue #1 regression: `while` loop carrying pure-heap `Prod Nat (Array UInt8)` (0 scalar leaves)
+    must pass ownership check cleanly. -/
+def heapProdWhileLoop (n : Nat) : BaseIO Nat := do
+  let mut i : Nat := 0
+  let mut arr : Array UInt8 := #[]
+  while i < n do
+    arr := arr.push i.toUInt8
+    i := i + 1
+  return arr.size
+
 /-! ### Optimized (`compiler.scalarizeLoops := true`, default) -/
 
 /-- Shape 1: `for i in [:8]` with `let mut firstIdx : UInt32` + early `return (natPort, isNew)`. -/
@@ -280,10 +315,14 @@ def main : IO Unit := do
   let w1b ← nestedWhileBase 0x100000 0x200000 0x300000 0x400000 0x500000 255 12
   if w1o != w1b then throw <| IO.userError s!"while mismatch: {w1o} vs {w1b}"
 
+  let sj ← sliceJpLoopOpt 0x8000 16
+  let hp ← heapProdWhileLoop 10
   IO.println s!"probe1={p1o}"
   IO.println s!"probe2={p2o}"
   IO.println s!"probe3={p3o}"
   IO.println s!"spin1={s1o}"
   IO.println s!"spin2={s2o}"
   IO.println s!"while={w1o}"
+  IO.println s!"sliceJp={sj}"
+  IO.println s!"heapProd={hp}"
   IO.println "AB_MATCH=OK"
