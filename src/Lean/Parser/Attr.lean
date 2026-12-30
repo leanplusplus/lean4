@@ -52,6 +52,8 @@ def externEntry := leading_parser
   optional (ident >> ppSpace) >> optional (nonReservedSymbol "inline ") >> strLit
 @[builtin_attr_parser] def extern     := leading_parser
   nonReservedSymbol "extern" >> many (ppSpace >> externEntry)
+@[builtin_attr_parser] def extern_inline := leading_parser
+  nonReservedSymbol "extern_inline" >> ppSpace >> strLit
 
 /--
 Declares this tactic to be an alias or alternative form of an existing tactic.
