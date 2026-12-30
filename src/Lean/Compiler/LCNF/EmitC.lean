@@ -363,6 +363,14 @@ structure Context where
   `isShared` let vars and `jp` params on unboxed call results statically folded to `Bool.true` (never reuse).
   -/
   unboxKnownShared : FVarIdSet := {}
+  /--
+  Dead `resetjp` token params receiving `.erased` on all reachable paths (elide `del`).
+  -/
+  unboxKnownErased : FVarIdSet := {}
+  /--
+  Virtual `.optionShape` vars mapped to `(cVarName, tagLeafIdx)` for `cases` tag inspection.
+  -/
+  unboxOptionTags : Std.HashMap FVarId (String × Nat) := {}
 
 structure State where
   buf : String := ""
@@ -1679,6 +1687,21 @@ where
   go (sub : UnboxScalars.UnboxReturnShape) (leafIdx : Nat) (target : String) (depth : Nat) :
       EmitM Nat := do
     match sub with
+    | .unitVal =>
+      emitLn s!"{target} = lean_box(0);"
+      return leafIdx
+    | .optionShape inner =>
+      emitLn s!"if ({srcExpr}.f{leafIdx} == 0)"
+      withEmitBlock do
+        emitLn s!"{target} = lean_box(0);"
+      emitLn "else"
+      withEmitBlock do
+        let iv := s!"_uopt_{depth}"
+        emitLn s!"lean_object* {iv};"
+        let nextIdx ← go inner (leafIdx + 1) iv (depth + 1)
+        emitLn s!"{target} = lean_alloc_ctor(1, 1, 0);"
+        emitLn s!"lean_ctor_set({target}, 0, {iv});"
+        return nextIdx
     | .boxedScalar ty =>
       emitLn s!"{target} = {ty.boxOpName}({srcExpr}.f{leafIdx});"
       return leafIdx + 1
@@ -1708,14 +1731,75 @@ where
           emitLn s!"lean_ctor_set({target}, {i}, {childVars[i]});"
         return k
 
-def emitUnboxLeafExpr (leaf : UnboxScalars.UnboxLeafExpr) : EmitM Unit := do
-  match leaf with
-  | .fvar x => emit x
-  | .lit bits ty => emit (ty.formatLit bits)
-  | .callLeaf cid leafIdx =>
-    match (← read).unboxByCallId[cid]? with
-    | some (varName, _) => emit s!"{varName}.f{leafIdx}"
-    | none => unreachable!
+/-- Runtime zero-alloc unpack of an owned `lean_object*` of known `UnboxReturnShape` into
+    consecutive fields of `dstExpr` starting at `leafIdx`. -/
+partial def emitUnboxUnpackObj (sub : UnboxScalars.UnboxReturnShape) (srcExpr : String)
+    (dstExpr : String) (leafIdx : Nat) (owned : Bool) (depth : Nat := 0) : EmitM Nat := do
+  match sub with
+  | .unitVal => return leafIdx
+  | .boxedScalar ty =>
+    emitLn s!"{dstExpr}.f{leafIdx} = {ty.unboxOpName}({srcExpr});"
+    if owned then
+      emitLn s!"lean_dec({srcExpr});"
+    return leafIdx + 1
+  | .scalarCtor _ _ _ slots =>
+    let mut k := leafIdx
+    for slot in slots do
+      if slot.isUsize then
+        emitLn s!"{dstExpr}.f{k} = lean_ctor_get_usize({srcExpr}, {slot.wordIdx});"
+      else
+        let offExpr := offsetExpression slot.wordIdx slot.byteOffset
+        emitLn s!"{dstExpr}.f{k} = {slot.ty.sprojOpName}({srcExpr}, {offExpr});"
+      k := k + 1
+    if owned then
+      emitLn s!"lean_dec({srcExpr});"
+    return k
+  | .objCtor _ fields =>
+    withEmitBlock do
+      let mut k := leafIdx
+      for h : i in 0...fields.size do
+        let cv := s!"_unp_{depth}_{i}"
+        emitLn s!"lean_object* {cv} = lean_ctor_get({srcExpr}, {i});"
+        k ← emitUnboxUnpackObj fields[i] cv dstExpr k false (depth + 1)
+      if owned then
+        emitLn s!"lean_dec({srcExpr});"
+      return k
+  | .optionShape inner =>
+    emitLn s!"if (lean_obj_tag({srcExpr}) == 0)"
+    withEmitBlock do
+      emitLn s!"{dstExpr}.f{leafIdx} = 0;"
+      let innerTys := inner.flatten
+      for h : i in 0...innerTys.size do
+        emitLn s!"{dstExpr}.f{leafIdx + 1 + i} = {innerTys[i].formatLit 0};"
+    emitLn "else"
+    withEmitBlock do
+      emitLn s!"{dstExpr}.f{leafIdx} = 1;"
+      let cv := s!"_unp_opt_{depth}"
+      emitLn s!"lean_object* {cv} = lean_ctor_get({srcExpr}, 0);"
+      let nextIdx ← emitUnboxUnpackObj inner cv dstExpr (leafIdx + 1) false (depth + 1)
+      if owned then
+        emitLn s!"lean_dec_ref({srcExpr});"
+      return nextIdx
+
+def emitAssignUnboxLeaves (dstExpr : String) (vals : Array UnboxScalars.UnboxLeafExpr) : EmitM Unit := do
+  let mut k : Nat := 0
+  for leaf in vals do
+    match leaf with
+    | .fvar x =>
+      emit s!"{dstExpr}.f{k} = "; emit x; emitLn ";"
+      k := k + 1
+    | .lit bits ty =>
+      emitLn s!"{dstExpr}.f{k} = {ty.formatLit bits};"
+      k := k + 1
+    | .callLeaf cid leafIdx =>
+      match (← read).unboxByCallId[cid]? with
+      | some (varName, _) =>
+        emitLn s!"{dstExpr}.f{k} = {varName}.f{leafIdx};"
+        k := k + 1
+      | none => unreachable!
+    | .unpackObj x sub =>
+      let xStr ← EmitToString.toEmitString x
+      k ← emitUnboxUnpackObj sub xStr dstExpr k true 0
 
 def emitLetDecl (decl : LetDecl .impure) : EmitM Unit := do
   let ctx ← read
@@ -2368,7 +2452,7 @@ where
 
   emitDel (fvarId : FVarId) (nextIsReturn : Bool := false) : EmitM Unit := do
     let ctx ← read
-    if ctx.unboxVirtVars.contains fvarId then
+    if ctx.unboxVirtVars.contains fvarId || ctx.unboxKnownErased.contains fvarId then
       return ()
     if let some sl := ctx.stackLocals[fvarId]? then
       let env ← getEnv
@@ -2440,6 +2524,9 @@ where
       return none
 
   emitTag (fvarId : FVarId) : EmitM Unit := do
+    if let some (varName, tagIdx) := (← read).unboxOptionTags[fvarId]? then
+      emit s!"{varName}.f{tagIdx}"
+      return ()
     let type ← getType fvarId
     if type.isObj then do
       emitCApp1 "lean_obj_tag" fvarId
@@ -2508,8 +2595,7 @@ where
       | some (.leaves vals) =>
         withEmitBlock do
           emit plan.shape.structName; emitLn " _ur_ret;"
-          for h : i in 0...vals.size do
-            emit s!"_ur_ret.f{i} = "; emitUnboxLeafExpr vals[i]; emitLn ";"
+          emitAssignUnboxLeaves "_ur_ret" vals
           emitLn "return _ur_ret;"
       | none => unreachable!
     else
@@ -2532,8 +2618,8 @@ where
             | some (.structVar x) =>
               emit p.binderName; emit " = "; emit x; emitLn ";"
             | some (.leaves vals) =>
-              for h : i in 0...vals.size do
-                emit p.binderName; emit s!".f{i} = "; emitUnboxLeafExpr vals[i]; emitLn ";"
+              let pStr ← EmitToString.toEmitString p.binderName
+              emitAssignUnboxLeaves pStr vals
             | none => unreachable!
           | .erased => unreachable!
           continue
@@ -2952,12 +3038,16 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
         Std.HashMap FVarId (String × UnboxScalars.CallerUnboxCall) ×
         FVarIdSet ×
         Std.HashMap FVarId (String × Nat) ×
-        FVarIdSet := Id.run do
+        FVarIdSet ×
+        FVarIdSet ×
+        Std.HashMap FVarId (String × Nat) := Id.run do
       let mut decls : Array (String × String) := #[]
       let mut byCallId : Std.HashMap FVarId (String × UnboxScalars.CallerUnboxCall) := {}
       let mut virtVars : FVarIdSet := {}
       let mut leafReads : Std.HashMap FVarId (String × Nat) := {}
       let mut knownShared : FVarIdSet := {}
+      let mut knownErased : FVarIdSet := {}
+      let mut optionTags : Std.HashMap FVarId (String × Nat) := {}
       for h : i in 0...ucalls.size do
         let uc := ucalls[i]
         let varName := s!"_ur_{i}"
@@ -2969,16 +3059,22 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
           leafReads := leafReads.insert fv (varName, leafIdx)
         for fv in uc.knownShared do
           knownShared := knownShared.insert fv
-      return (decls, byCallId, virtVars, leafReads, knownShared)
+        for fv in uc.knownErased do
+          knownErased := knownErased.insert fv
+        for (fv, tagIdx) in uc.optionTagLeaves do
+          optionTags := optionTags.insert fv (varName, tagIdx)
+      return (decls, byCallId, virtVars, leafReads, knownShared, knownErased, optionTags)
 
     let computeCallerUnbox (skipIds : FVarIdSet) :
         Array (String × String) ×
         Std.HashMap FVarId (String × UnboxScalars.CallerUnboxCall) ×
         FVarIdSet ×
         Std.HashMap FVarId (String × Nat) ×
-        FVarIdSet :=
+        FVarIdSet ×
+        FVarIdSet ×
+        Std.HashMap FVarId (String × Nat) :=
       if !compiler.unboxScalars.get opts || isSecret || scrubBytes?.isSome || isBoxedName decl.name then
-        (#[], {}, {}, {}, {})
+        (#[], {}, {}, {}, {}, {}, {})
       else
         packCallerUnbox (UnboxScalars.analyzeCallerUnboxCalls env decl skipIds)
 
@@ -3051,7 +3147,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       for (fv, _) in sroaVarLookup do sroaSkipIds := sroaSkipIds.insert fv
       for (fv, _) in sroaElidedBoxes do sroaSkipIds := sroaSkipIds.insert fv
       for (fv, _) in sroaByCallId do sroaSkipIds := sroaSkipIds.insert fv
-      let (callerUnboxDecls, unboxByCallId, unboxVirtVars, unboxLeafReads, unboxKnownShared) :=
+      let (callerUnboxDecls, unboxByCallId, unboxVirtVars, unboxLeafReads, unboxKnownShared, unboxKnownErased, unboxOptionTags) :=
         computeCallerUnbox sroaSkipIds
       -- 1. Emit `static <ret> <baseName>___sroa(..., <sroaStructName>* _sroa_acc)`
       emit "static "; emit sroaRetCType; emit " "; emit sroaFnName; emit "("
@@ -3098,6 +3194,8 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
             unboxVirtVars
             unboxLeafReads
             unboxKnownShared
+            unboxKnownErased
+            unboxOptionTags
         }) do
           emitCode code
       -- 2. Emit exported ABI wrapper `LEAN_EXPORT <ret> <baseName>(...)`
@@ -3178,7 +3276,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
         if let some uplan := UnboxScalars.buildCalleePlan env decl shape sroaSkipIds then
           let unboxFnName := baseName ++ "___unbox"
           let structName := shape.structName
-          let (callerUnboxDecls, unboxByCallId, unboxVirtVars, unboxLeafReads, unboxKnownShared) :=
+          let (callerUnboxDecls, unboxByCallId, unboxVirtVars, unboxLeafReads, unboxKnownShared, unboxKnownErased, unboxOptionTags) :=
             packCallerUnbox uplan.callerCalls
           -- 1. Emit `LEAN_EXPORT <structName> <baseName>___unbox(...)`
           emit "LEAN_EXPORT "; emit structName; emit " "; emit unboxFnName
@@ -3219,6 +3317,8 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
                 unboxVirtVars
                 unboxLeafReads
                 unboxKnownShared
+                unboxKnownErased
+                unboxOptionTags
             }) do
               emitCode code
           -- 2. Emit thin exported ABI wrapper `LEAN_EXPORT lean_object* <baseName>(...)`
@@ -3270,7 +3370,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       for (fv, _) in sroaElidedBoxes do retUnboxSkipIds := retUnboxSkipIds.insert fv
       for (fv, _) in retSroaByCallId do retUnboxSkipIds := retUnboxSkipIds.insert fv
       for (fv, _) in rplan.tailForwardCalls do retUnboxSkipIds := retUnboxSkipIds.insert fv
-      let (callerUnboxDecls, unboxByCallId, unboxVirtVars, unboxLeafReads, unboxKnownShared) :=
+      let (callerUnboxDecls, unboxByCallId, unboxVirtVars, unboxLeafReads, unboxKnownShared, unboxKnownErased, unboxOptionTags) :=
         computeCallerUnbox retUnboxSkipIds
       -- 1. Emit `static void <baseName>___sroa(..., <sroaStructName>* _sroa_acc)`
       emit "static void "; emit sroaFnName; emit "("
@@ -3314,6 +3414,8 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
             unboxVirtVars
             unboxLeafReads
             unboxKnownShared
+            unboxKnownErased
+            unboxOptionTags
         }) do
           emitCode code
       -- 2. Emit exported ABI wrapper `LEAN_EXPORT lean_object* <baseName>(...)`
@@ -3415,7 +3517,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       for (fv, _) in sroaElidedBoxes do bodySkipIds := bodySkipIds.insert fv
       for (fv, _) in sroaByCallId do bodySkipIds := bodySkipIds.insert fv
       for (fv, _) in retSroaByCallId do bodySkipIds := bodySkipIds.insert fv
-      let (callerUnboxDecls, unboxByCallId, unboxVirtVars, unboxLeafReads, unboxKnownShared) :=
+      let (callerUnboxDecls, unboxByCallId, unboxVirtVars, unboxLeafReads, unboxKnownShared, unboxKnownErased, unboxOptionTags) :=
         computeCallerUnbox bodySkipIds
       withEmitBlock do
         if psNoVoid.size > closureMaxArgs && isBoxedName decl.name then
@@ -3460,6 +3562,8 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
             unboxVirtVars
             unboxLeafReads
             unboxKnownShared
+            unboxKnownErased
+            unboxOptionTags
         }) do
           emitCode code
 
