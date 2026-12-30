@@ -36,13 +36,13 @@ assert not opt_lam_fns, f"unexpected lambda-lifted closures in Opt loops: {opt_l
 
 # 2. Shape 2 (`nestedWhileOpt`): outer `while running`, inner `while batch < 64`, inner `for _ in [:200]`
 #    and caller must ALL have 0 `lean_alloc_ctor`, 0 `lean_box_uint*`, 0 `lean_apply_*`, and `goto _start;`.
-nested_sroa = re.findall(
-    r"static\s+void\s+(l_\w*nestedWhileOpt\w*___scalar(?:___redArg)?___sroa)\s*\([^)]*\)\s*\{", c_src
+nested_helpers = re.findall(
+    r"(static|LEAN_EXPORT)\s+[^\n;{}]*\b(l_\w*nestedWhileOpt\w*___scalar___redArg___(?:sroa|unbox))\s*\([^)]*\)\s*\{", c_src
 )
-assert len(nested_sroa) >= 2, f"expected >= 2 nestedWhileOpt ___scalar___sroa helpers, found {nested_sroa}"
+assert len(nested_helpers) >= 2, f"expected >= 2 nestedWhileOpt ___scalar___redArg___(sroa|unbox) helpers, found {nested_helpers}"
 has_goto_start = 0
-for fn in nested_sroa:
-    body = extract_c_fn(c_src, fn, is_static=True)
+for kind, fn in nested_helpers:
+    body = extract_c_fn(c_src, fn, is_static=(kind == "static"))
     for bad in ("lean_alloc_ctor", "lean_box_uint", "lean_apply_"):
         assert bad not in body, f"{fn}: unexpected `{bad}`:\n{body}"
     if "goto _start;" in body:
@@ -52,7 +52,7 @@ assert has_goto_start >= 2, f"expected >= 2 nestedWhileOpt helpers with `goto _s
 nested_caller = extract_c_fn(c_src, "lean_test_loops_nested_while_opt")
 for bad in ("lean_alloc_ctor", "lean_box_uint", "lean_apply_"):
     assert bad not in nested_caller, f"nestedWhileOpt caller: unexpected `{bad}`:\n{nested_caller}"
-assert "___sroa(" in nested_caller, f"nestedWhileOpt caller missing ___sroa call:\n{nested_caller}"
+assert ("___sroa(" in nested_caller or "___unbox(" in nested_caller), f"nestedWhileOpt caller missing ___sroa/___unbox call:\n{nested_caller}"
 
 # 3. Shape 3 (`spinBreakOpt` and `spinBreakMultiOpt`): 0 `lean_alloc_ctor`, 0 `lean_box_uint*`, `goto _start;`.
 for caller_name in ("lean_test_loops_spin_break_opt", "lean_test_loops_spin_multi_opt"):
@@ -60,27 +60,29 @@ for caller_name in ("lean_test_loops_spin_break_opt", "lean_test_loops_spin_mult
     for bad in ("lean_alloc_ctor", "lean_box_uint", "lean_apply_"):
         assert bad not in cbody, f"{caller_name}: unexpected `{bad}`:\n{cbody}"
 
-spin_multi_sroa = re.findall(
-    r"static\s+void\s+(l_\w*spinBreakMultiOpt\w*___scalar(?:___redArg)?___sroa)\s*\([^)]*\)\s*\{", c_src
+spin_multi_helpers = re.findall(
+    r"(static|LEAN_EXPORT)\s+[^\n;{}]*\b(l_\w*spinBreakMultiOpt\w*___scalar___redArg___(?:sroa|unbox))\s*\([^)]*\)\s*\{", c_src
 )
-assert len(spin_multi_sroa) == 1, f"expected 1 spinBreakMultiOpt ___scalar___sroa, found {spin_multi_sroa}"
-sm_body = extract_c_fn(c_src, spin_multi_sroa[0], is_static=True)
-assert "goto _start;" in sm_body, f"missing goto _start in {spin_multi_sroa[0]}"
+assert len(spin_multi_helpers) == 1, f"expected 1 spinBreakMultiOpt ___scalar___redArg___(sroa|unbox), found {spin_multi_helpers}"
+sm_kind, sm_fn = spin_multi_helpers[0]
+sm_body = extract_c_fn(c_src, sm_fn, is_static=(sm_kind == "static"))
+assert "goto _start;" in sm_body, f"missing goto _start in {sm_fn}"
 for bad in ("lean_alloc_ctor", "lean_box_uint", "lean_apply_"):
-    assert bad not in sm_body, f"{spin_multi_sroa[0]}: unexpected `{bad}`:\n{sm_body}"
+    assert bad not in sm_body, f"{sm_fn}: unexpected `{bad}`:\n{sm_body}"
 
 # 4. Shape 1 (`probeForOpt`): scalarized `for i in [:8]` loop has 0 `lean_box_uint*`, 0 `lean_apply_*`, `goto _start;`.
-probe_sroa = re.findall(
-    r"static\s+void\s+(l_\w*probeForOpt\w*___scalar(?:___redArg)?___sroa)\s*\([^)]*\)\s*\{", c_src
+probe_helpers = re.findall(
+    r"(static|LEAN_EXPORT)\s+[^\n;{}]*\b(l_\w*probeForOpt\w*___scalar___redArg___(?:sroa|unbox))\s*\([^)]*\)\s*\{", c_src
 )
-assert len(probe_sroa) == 1, f"expected 1 probeForOpt ___scalar___sroa, found {probe_sroa}"
-p_body = extract_c_fn(c_src, probe_sroa[0], is_static=True)
-assert "goto _start;" in p_body, f"missing goto _start in {probe_sroa[0]}"
+assert len(probe_helpers) == 1, f"expected 1 probeForOpt ___scalar___redArg___(sroa|unbox), found {probe_helpers}"
+p_kind, p_fn = probe_helpers[0]
+p_body = extract_c_fn(c_src, p_fn, is_static=(p_kind == "static"))
+assert "goto _start;" in p_body, f"missing goto _start in {p_fn}"
 for bad in ("lean_box_uint", "lean_apply_"):
-    assert bad not in p_body, f"{probe_sroa[0]}: unexpected `{bad}`:\n{p_body}"
+    assert bad not in p_body, f"{p_fn}: unexpected `{bad}`:\n{p_body}"
 
 # 5. Confirm A/B toggle: `nestedWhileBase` (`compiler.scalarizeLoops := false`) was NOT scalarized.
-base_sroa = re.findall(r"(l_\w*nestedWhileBase\w*___scalar(?:___redArg)?___sroa)", c_src)
+base_sroa = re.findall(r"(l_\w*nestedWhileBase\w*___scalar(?:___redArg)?___(?:sroa|unbox))", c_src)
 assert not base_sroa, f"nestedWhileBase should not be scalarized when option is false: {base_sroa}"
 base_lams = re.findall(r"(l_\w*nestedWhileBase\w*___lam__)", c_src)
 assert len(base_lams) >= 1, "expected nestedWhileBase (option=false) to retain baseline ___lam__ closures"
