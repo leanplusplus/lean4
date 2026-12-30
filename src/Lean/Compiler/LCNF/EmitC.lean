@@ -300,6 +300,10 @@ structure Context where
   -/
   localLoopPlans : Std.HashMap Name (String × StackAlloc.LoopAccPlan) := {}
   /--
+  Module-local return-value stack SROA plans (`declName ↦ (structTypeName, plan)`).
+  -/
+  localRetPlans : Std.HashMap Name (String × StackAlloc.ReturnSroaPlan) := {}
+  /--
   Active SROA virtual-variable table for `currFn`:
   maps any tracked node/leaf alias `FVarId` to `(accExpr, isPtr, shape, path)`.
   -/
@@ -321,6 +325,14 @@ structure Context where
   Same-module caller calls lowered to `___sroa` (`callLetId ↦ (callIdx, structTypeName, CallerSroaCall)`).
   -/
   sroaByCallId : Std.HashMap FVarId (Nat × String × StackAlloc.CallerSroaCall) := {}
+  /--
+  Same-module caller calls lowered to `___ret_sroa` (`callLetId ↦ (callIdx, structTypeName, CallerReturnSroaCall)`).
+  -/
+  retSroaByCallId : Std.HashMap FVarId (Nat × String × StackAlloc.CallerReturnSroaCall) := {}
+  /--
+  Tail-forwarded calls inside a `___ret_sroa` body (`callLetId ↦ calleeName`).
+  -/
+  sroaRetTailForward : Std.HashMap FVarId Name := {}
   /--
   Map from `LetDecl.fvarId` to its `LetValue` in `currFn` (for `SimpleGroundExpr` initializer lookup).
   -/
@@ -1340,6 +1352,8 @@ where
         return didChange
       else if ctx.sroaKnownUnshared.contains decl.fvarId || ctx.sroaElidedBoxes.contains decl.fvarId then
         go k didChange
+      else if ctx.retSroaByCallId.contains decl.fvarId || ctx.sroaRetTailForward.contains decl.fvarId then
+        go k didChange
       else if let some (_, _, sc) := ctx.sroaByCallId[decl.fvarId]? then
         if sc.plan.returnsAcc then
           go k didChange
@@ -1734,6 +1748,37 @@ where
 
   emitFap (fn : Name) (args : Array (Arg .impure)) : EmitM Unit := do
     let ctx ← read
+    if let some callee := ctx.sroaRetTailForward[decl.fvarId]? then
+      let some sig ← getImpureSignature? callee | unreachable!
+      let ps := sig.params
+      let sroaFnName := (← toCName callee) ++ "___sroa"
+      let mut callArgs : Array String := #[]
+      for h : i in 0...args.size do
+        if !(ps[i]?.map (·.type.isVoid) |>.getD false) then
+          callArgs := callArgs.push (← args[i].toCString)
+      callArgs := callArgs.push "_sroa_acc"
+      emit sroaFnName; emit "("
+      for h : i in 0...callArgs.size do
+        if i > 0 then emit ", "
+        emit callArgs[i]
+      emitLn ");"
+      return ()
+    if let some (callIdx, _, _) := ctx.retSroaByCallId[decl.fvarId]? then
+      let accVar := s!"_sroa_r_{callIdx}"
+      let some sig ← getImpureSignature? fn | unreachable!
+      let ps := sig.params
+      let sroaFnName := (← toCName fn) ++ "___sroa"
+      let mut callArgs : Array String := #[]
+      for h : i in 0...args.size do
+        if !(ps[i]?.map (·.type.isVoid) |>.getD false) then
+          callArgs := callArgs.push (← args[i].toCString)
+      callArgs := callArgs.push s!"&{accVar}"
+      emit sroaFnName; emit "("
+      for h : i in 0...callArgs.size do
+        if i > 0 then emit ", "
+        emit callArgs[i]
+      emitLn ");"
+      return ()
     if let some (callIdx, _, sc) := ctx.sroaByCallId[decl.fvarId]? then
       let accVar := s!"_sroa_c_{callIdx}"
       if sc.elidedInitNodes.isEmpty then
@@ -2845,6 +2890,93 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
           emitLn "return _sroa_ret;"
       return ()
 
+    if let some (sroaStructName, rplan) := (← read).localRetPlans[decl.name]? then
+      let sroaFnName := baseName ++ "___sroa"
+      let mut stackLocalOrder := collectStackLocals code
+      let mut stackLocals := stackLocalOrder.foldl (init := ({} : Std.HashMap FVarId StackLocalInfo))
+        fun acc sl => acc.insert sl.fvarId sl
+      let mut sroaVarLookup : Std.HashMap FVarId (String × Bool × StackAlloc.LoopAccShape × Array Nat) := {}
+      for (fv, path) in rplan.elidedNodes do
+        sroaVarLookup := sroaVarLookup.insert fv ("_sroa_acc", true, rplan.shape, path)
+      let mut sroaElidedBoxes := rplan.elidedBoxes
+      let mut retSroaByCallId : Std.HashMap FVarId (Nat × String × StackAlloc.CallerReturnSroaCall) := {}
+      let mut callerSroaDecls : Array (String × String) := #[]
+      if !isSecret && scrubBytes?.isNone then
+        let ctxRead ← read
+        let retPlanMap : Std.HashMap Name StackAlloc.ReturnSroaPlan :=
+          ctxRead.localRetPlans.fold (init := {}) fun acc k (_, p) => acc.insert k p
+        let skipIds := rplan.tailForwardCalls.fold (init := ({} : FVarIdSet)) fun acc k _ => acc.insert k
+        let rawRetCalls ← StackAlloc.analyzeCallerReturnSroaCalls retPlanMap skipIds decl
+        for rc in rawRetCalls do
+          let mut overlaps := sroaVarLookup.contains rc.callLetId || sroaElidedBoxes.contains rc.callLetId
+          for (fv, _) in rc.resPaths do
+            if sroaVarLookup.contains fv || sroaElidedBoxes.contains fv then
+              overlaps := true
+          if !overlaps then
+            if let some (structName, _) := ctxRead.localRetPlans[rc.calleeName]? then
+              let idx := callerSroaDecls.size
+              let varName := s!"_sroa_r_{idx}"
+              callerSroaDecls := callerSroaDecls.push (structName, varName)
+              retSroaByCallId := retSroaByCallId.insert rc.callLetId (idx, structName, rc)
+              for (fv, path) in rc.resPaths do
+                sroaVarLookup := sroaVarLookup.insert fv (varName, false, rc.plan.shape, path)
+      -- 1. Emit `static void <baseName>___ret_sroa(..., <sroaStructName>* _sroa_acc)`
+      emit "static void "; emit sroaFnName; emit "("
+      let mut emittedParam := false
+      for h : i in 0...ps.size do
+        if !ps[i].type.isVoid then
+          if emittedParam then emit ", "
+          emit ps[i].type.toCType; emit " "; emit ps[i].binderName
+          emittedParam := true
+      if emittedParam then emit ", "
+      emit sroaStructName; emit "* _sroa_acc)"
+      withEmitBlock do
+        for (structName, varName) in callerSroaDecls do
+          emitLn s!"{structName} {varName};"
+        for sl in stackLocalOrder do
+          let sname ← stackStorageName sl.binderName
+          let numPtrWords := sl.ctorInfo.size + sl.ctorInfo.usize
+          emitLn s!"LEAN_STACK_CTOR({sname}, {numPtrWords}, {sl.ctorInfo.ssize});"
+        emitLn "_start:"
+        withReader (fun ctx => {
+          ctx with
+            currFn := decl.name
+            currParams := ps
+            secretWipeMap := wipeMap
+            stackLocals
+            stackLocalOrder
+            wipeSecretFrame := false
+            canElideUniqueChecks
+            uniqueMutSites
+            uniqueResetTokens
+            sroaVarLookup
+            sroaElidedBoxes
+            retSroaByCallId
+            sroaRetTailForward := rplan.tailForwardCalls
+            currLetValues
+            activeSroaAccIdx? := none
+            activeSroaReturnsAcc := true
+        }) do
+          emitCode code
+      -- 2. Emit exported ABI wrapper `LEAN_EXPORT lean_object* <baseName>(...)`
+      emit "LEAN_EXPORT "; emit decl.type.toCType; emit " "; emit baseName
+      emitParamList
+      withEmitBlock do
+        emitLn s!"{sroaStructName} _sroa_acc;"
+        emit sroaFnName; emit "("
+        let mut emittedArg := false
+        for h : i in 0...ps.size do
+          if !ps[i].type.isVoid then
+            if emittedArg then emit ", "
+            emit ps[i].binderName
+            emittedArg := true
+        if emittedArg then emit ", "
+        emitLn "&_sroa_acc);"
+        emitLn "lean_object* _sroa_res;"
+        emitPackAlloc rplan.shape "_sroa_acc" false "_sroa_res"
+        emitLn "return _sroa_res;"
+      return ()
+
     let emitBody : EmitM Unit := do
       let code ← if isSecret || scrubBytes?.isSome then hoistScalarCtorAllocs code else pure code
       let mut stackLocalOrder := collectStackLocals code
@@ -2856,6 +2988,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       let mut sroaElidedIncs : FVarIdSet := {}
       let mut sroaElidedDecs : FVarIdSet := {}
       let mut sroaByCallId : Std.HashMap FVarId (Nat × String × StackAlloc.CallerSroaCall) := {}
+      let mut retSroaByCallId : Std.HashMap FVarId (Nat × String × StackAlloc.CallerReturnSroaCall) := {}
       let mut callerSroaDecls : Array (String × String) := #[]
       let mut jpSroaDecl? : Option String := none
       if !isSecret && scrubBytes?.isNone && !isBoxedName decl.name then
@@ -2875,29 +3008,50 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
               sroaElidedBoxes := sroaElidedBoxes.insert bx val
             for (fv, path) in sc.resPaths do
               sroaVarLookup := sroaVarLookup.insert fv (varName, false, sc.plan.shape, path)
-        if !callerCalls.isEmpty then
+        let retPlanMap : Std.HashMap Name StackAlloc.ReturnSroaPlan :=
+          ctxRead.localRetPlans.fold (init := {}) fun acc k (_, p) => acc.insert k p
+        let rawRetCalls ← StackAlloc.analyzeCallerReturnSroaCalls retPlanMap {} decl
+        for rc in rawRetCalls do
+          let mut overlaps := sroaVarLookup.contains rc.callLetId || sroaElidedBoxes.contains rc.callLetId
+          for (fv, _) in rc.resPaths do
+            if sroaVarLookup.contains fv || sroaElidedBoxes.contains fv then
+              overlaps := true
+          if !overlaps then
+            if let some (structName, _) := ctxRead.localRetPlans[rc.calleeName]? then
+              let idx := callerSroaDecls.size
+              let varName := s!"_sroa_r_{idx}"
+              callerSroaDecls := callerSroaDecls.push (structName, varName)
+              retSroaByCallId := retSroaByCallId.insert rc.callLetId (idx, structName, rc)
+              for (fv, path) in rc.resPaths do
+                sroaVarLookup := sroaVarLookup.insert fv (varName, false, rc.plan.shape, path)
+        if !callerCalls.isEmpty || !retSroaByCallId.isEmpty then
           let existingIds := stackLocals.fold (init := ({} : FVarIdSet)) fun acc k _ => acc.insert k
-          let extraStack ← StackAlloc.collectReadOnlyLoopBorrowCtors callerCalls existingIds decl
+          let retRoCalls : Array (FVarId × Array Nat) :=
+            retSroaByCallId.fold (init := #[]) fun acc cid (_, _, rc) =>
+              acc.push (cid, rc.plan.readOnlyBorrowParams)
+          let extraStack ← StackAlloc.collectReadOnlyLoopBorrowCtors callerCalls existingIds decl retRoCalls
           if !extraStack.isEmpty then
             let bNames := collectBinderNamesMap code
             for (fv, info) in extraStack do
-              let bn := bNames.getD fv `stack_ro
-              let sl : StackLocalInfo := { fvarId := fv, binderName := bn, ctorInfo := info }
-              stackLocals := stackLocals.insert fv sl
-              stackLocalOrder := stackLocalOrder.push sl
-        else if let some jplan ← StackAlloc.analyzeJpLoopAcc decl then
-          jpSroaDecl? := some s!"struct \{ {renderSroaStructFields jplan.leaves}} _sroa_jp;"
-          for (fv, path) in jplan.varPaths do
-            sroaVarLookup := sroaVarLookup.insert fv ("_sroa_jp", false, jplan.shape, path)
-          for (fv, path) in jplan.elidedInitNodes do
-            sroaVarLookup := sroaVarLookup.insert fv ("_sroa_jp", false, jplan.shape, path)
-          for (bx, val) in jplan.elidedInitBoxes do
-            sroaElidedBoxes := sroaElidedBoxes.insert bx val
-          for (bx, val) in jplan.unboxedBoxes do
-            sroaElidedBoxes := sroaElidedBoxes.insert bx val
-          sroaKnownUnshared := jplan.knownUnshared.union jplan.knownUnsharedParams
-          sroaElidedIncs := jplan.elidedIncs
-          sroaElidedDecs := jplan.elidedDecs
+              if !sroaVarLookup.contains fv && !sroaElidedBoxes.contains fv then
+                let bn := bNames.getD fv `stack_ro
+                let sl : StackLocalInfo := { fvarId := fv, binderName := bn, ctorInfo := info }
+                stackLocals := stackLocals.insert fv sl
+                stackLocalOrder := stackLocalOrder.push sl
+        else if retSroaByCallId.isEmpty then
+          if let some jplan ← StackAlloc.analyzeJpLoopAcc decl then
+            jpSroaDecl? := some s!"struct \{ {renderSroaStructFields jplan.leaves}} _sroa_jp;"
+            for (fv, path) in jplan.varPaths do
+              sroaVarLookup := sroaVarLookup.insert fv ("_sroa_jp", false, jplan.shape, path)
+            for (fv, path) in jplan.elidedInitNodes do
+              sroaVarLookup := sroaVarLookup.insert fv ("_sroa_jp", false, jplan.shape, path)
+            for (bx, val) in jplan.elidedInitBoxes do
+              sroaElidedBoxes := sroaElidedBoxes.insert bx val
+            for (bx, val) in jplan.unboxedBoxes do
+              sroaElidedBoxes := sroaElidedBoxes.insert bx val
+            sroaKnownUnshared := jplan.knownUnshared.union jplan.knownUnsharedParams
+            sroaElidedIncs := jplan.elidedIncs
+            sroaElidedDecs := jplan.elidedDecs
       withEmitBlock do
         if psNoVoid.size > closureMaxArgs && isBoxedName decl.name then
           psNoVoid.size.forM fun i _ => do
@@ -2930,6 +3084,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
             sroaElidedIncs
             sroaElidedDecs
             sroaByCallId
+            retSroaByCallId
             currLetValues
             activeSroaAccIdx? := none
             activeSroaReturnsAcc := false
@@ -3240,7 +3395,7 @@ def prepareLoopAccPlans (localDecls : Array (Decl .impure)) :
   let mut plans : Std.HashMap Name (String × StackAlloc.LoopAccPlan) := {}
   let mut fwdDecls := ""
   for decl in localDecls do
-    if hasInitAttr env decl.name || isSimpleGroundDecl env decl.name || isBoxedName decl.name then
+    if hasInitAttr env decl.name || isSimpleGroundDecl env decl.name || isBoxedName decl.name || isClosedTermName env decl.name then
       continue
     if isSecretFnForCodegen env decl.name || (Secret.getSecretScrubBytes? env decl.name).isSome then
       continue
@@ -3261,6 +3416,55 @@ def prepareLoopAccPlans (localDecls : Array (Decl .impure)) :
         s!"static {retCType} {baseName}___sroa({paramsStr});\n"
   return (plans, fwdDecls)
 
+def prepareReturnSroaPlans (localDecls : Array (Decl .impure))
+    (localLoopPlans : Std.HashMap Name (String × StackAlloc.LoopAccPlan)) :
+    EmitM (Std.HashMap Name (String × StackAlloc.ReturnSroaPlan) × String) := do
+  let env ← getEnv
+  -- Only emit return-SROA helpers for functions that are actually called by another non-boxed local decl.
+  let mut localCalled : NameSet := {}
+  for d in localDecls do
+    if isBoxedName d.name then continue
+    if let .code c := d.value then
+      for callee in StackAlloc.collectAllCallees c do
+        if callee != d.name then
+          localCalled := localCalled.insert callee
+  let mut plans : Std.HashMap Name (String × StackAlloc.ReturnSroaPlan) := {}
+  let mut planOnly : Std.HashMap Name StackAlloc.ReturnSroaPlan := {}
+  let mut fwdDecls := ""
+  for decl in localDecls do
+    if localLoopPlans.contains decl.name || !localCalled.contains decl.name || plans.contains (decl.name ++ `_scalar) then
+      continue
+    if (getExportNameFor? env decl.name).isSome then
+      continue
+    if hasInitAttr env decl.name || isSimpleGroundDecl env decl.name || isBoxedName decl.name || isClosedTermName env decl.name then
+      continue
+    if isSecretFnForCodegen env decl.name || (Secret.getSecretScrubBytes? env decl.name).isSome then
+      continue
+    if let some plan ← StackAlloc.analyzeReturnSroa planOnly decl then
+      let reusedStruct? : Option String :=
+        plan.tailForwardCalls.fold (init := none) fun acc _ callee =>
+          match acc with
+          | some s => some s
+          | none => (plans[callee]?).map (·.1)
+      let (structName, emitTypedef) ← match reusedStruct? with
+        | some sn => pure (sn, false)
+        | none =>
+          let idx ← modifyGet fun s => (s.sroaStructCounter, { s with sroaStructCounter := s.sroaStructCounter + 1 })
+          pure (s!"_lean_sroa_t_{idx}", true)
+      plans := plans.insert decl.name (structName, plan)
+      planOnly := planOnly.insert decl.name plan
+      let baseName ← toCName decl.name
+      let mut paramTys : Array String := #[]
+      for h : i in 0...decl.params.size do
+        if !decl.params[i].type.isVoid then
+          paramTys := paramTys.push decl.params[i].type.toCType
+      paramTys := paramTys.push s!"{structName}*"
+      let paramsStr := String.intercalate ", " paramTys.toList
+      if emitTypedef then
+        fwdDecls := fwdDecls ++ s!"typedef struct \{ {renderSroaStructFields plan.leaves}} {structName};\n"
+      fwdDecls := fwdDecls ++ s!"static void {baseName}___sroa({paramsStr});\n"
+  return (plans, fwdDecls)
+
 def main : EmitM Unit := do
   emitFileHeader
   let afterHeader := (← get).buf
@@ -3270,12 +3474,13 @@ def main : EmitM Unit := do
   modify fun s => { s with buf := "" }
   let localDecls ← (← getLocalDecls).mapM (·.internalize (uniqueIdents := true))
   let (localLoopPlans, sroaFwdDecls) ← prepareLoopAccPlans localDecls
-  withReader (fun ctx => { ctx with localDecls, localLoopPlans }) do
+  let (localRetPlans, retSroaFwdDecls) ← prepareReturnSroaPlans localDecls localLoopPlans
+  withReader (fun ctx => { ctx with localDecls, localLoopPlans, localRetPlans }) do
     emitFns
   let st ← get
   let fnsBuf := st.buf
   let frameWipePrefix := if st.usedSecretFrameWipe then secretFrameWipeMacros else ""
-  modify fun s => { s with buf := afterHeader ++ frameWipePrefix ++ declsBuf ++ sroaFwdDecls ++ st.secretWipeHelperDecls ++ st.secretWipeHelperDefs ++ fnsBuf }
+  modify fun s => { s with buf := afterHeader ++ frameWipePrefix ++ declsBuf ++ sroaFwdDecls ++ retSroaFwdDecls ++ st.secretWipeHelperDecls ++ st.secretWipeHelperDefs ++ fnsBuf }
   if (← getEnv).header.isModule then
     emitInitFn (phases := .runtime)
     emitInitFn (phases := .comptime)

@@ -1,0 +1,7 @@
+probe1=(40005, true)
+probe2=(40013, true)
+probe3=(40007, true)
+spin1=128
+spin2=554050781186
+while=9740928
+AB_MATCH=OK
