@@ -9,6 +9,7 @@ prelude
 public import Lean.Compiler.LCNF.PullLetDecls
 public import Lean.Compiler.LCNF.OwnershipCheck
 public import Lean.Compiler.LCNF.StackAlloc
+public import Lean.Compiler.LCNF.UnboxScalars
 public import Lean.Compiler.LCNF.CSE
 public import Lean.Compiler.LCNF.JoinPoints
 public import Lean.Compiler.LCNF.Specialize
@@ -165,6 +166,7 @@ def builtinPassManager : PassManager := {
     detectSimpleGround,
     inferVisibility (phase := .impure),
     toposortPass,
+    unboxScalars,
     saveImpure, -- End of impure phase
   ]
 }
