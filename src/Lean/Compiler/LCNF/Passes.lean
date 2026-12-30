@@ -10,6 +10,7 @@ public import Lean.Compiler.LCNF.PullLetDecls
 public import Lean.Compiler.LCNF.OwnershipCheck
 public import Lean.Compiler.LCNF.StackAlloc
 public import Lean.Compiler.LCNF.UnboxScalars
+public import Lean.Compiler.LCNF.ScalarizeLoops
 public import Lean.Compiler.LCNF.CSE
 public import Lean.Compiler.LCNF.JoinPoints
 public import Lean.Compiler.LCNF.Specialize
@@ -132,6 +133,7 @@ def builtinPassManager : PassManager := {
     simp (occurrence := 3) (phase := .mono),
     reduceJpArity (phase := .mono),
     structProjCases,
+    scalarizeLoops,
     extendJoinPointContext (phase := .mono) (occurrence := 0),
     floatLetIn (phase := .mono) (occurrence := 1),
     reduceArity,
