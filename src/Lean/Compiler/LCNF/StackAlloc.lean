@@ -652,7 +652,8 @@ Verify exact single-allocation lexical lifecycle and per-site join-point loop sa
   iteration),
 - all jumps to any join point agree on `live`, and every `return` has `live = false`.
 -/
-partial def checkCandidateLifecycle (x : FVarId) (code : Code .impure) : Bool :=
+partial def checkCandidateLifecycle (x : FVarId) (code : Code .impure)
+    (roJpParams : Std.HashMap FVarId (Array Nat) := {}) (isPureScalar : Bool := false) : Bool :=
   go {} false code
 where
   letValueMentions (v : LetValue .impure) : Bool :=
@@ -697,10 +698,20 @@ where
           go jpLiveBody entryLive jpDecl.value &&
           go (jpLive.insert jpDecl.fvarId entryLive) live k
     | .jmp j args =>
-      !args.any (fun | .fvar y => y == x | .erased => false) &&
-      match jpLive[j]? with
-      | some expected => live == expected
-      | none => false
+      let mentionsX := args.any (fun | .fvar y => y == x | .erased => false)
+      if !mentionsX then
+        match jpLive[j]? with
+        | some expected => live == expected
+        | none => false
+      else if isPureScalar && live && jpLive[j]? == some false then
+        let safeIdxs := roJpParams[j]?.getD #[]
+        Id.run do
+          for h : i in 0...args.size do
+            if args[i] == .fvar x && !safeIdxs.contains i then
+              return false
+          return true
+      else
+        false
     | .cases cs =>
       (cs.discr != x || live) &&
       cs.alts.all fun alt => go jpLive live alt.getCode
@@ -772,11 +783,12 @@ partial def collectStackLocalCtors (sccNames : NameSet) (decl : Decl .impure)
     collectCandidates env allowRecDecl code #[] {} initSeen initDup
   if dupError || orderedCandidates.isEmpty then
     return {}
-  let pruned ← pruneEscaping sccNames code candidateMap
+  let roJpParams ← collectSafeScalarJpParams sccNames code {}
+  let pruned ← pruneEscaping sccNames roJpParams code candidateMap
   let mut promoted : Std.HashMap FVarId CtorInfo := {}
   let mut usedWords : Nat := 0
   for (x, info) in orderedCandidates do
-    if pruned.contains x && checkCandidateLifecycle x code then
+    if pruned.contains x && checkCandidateLifecycle x code roJpParams (info.size == 0) then
       let w := ctorStackWords info
       if usedWords + w <= maxStackFrameWords then
         promoted := promoted.insert x info
@@ -785,6 +797,74 @@ partial def collectStackLocalCtors (sccNames : NameSet) (decl : Decl .impure)
         break
   return promoted
 where
+  /-- Return `true` iff `p` is strictly read-only (`sproj`/`uproj` or `@&` borrowed calls,
+      never escaped, never `inc`'d, never passed to `jmp`) inside `c`. -/
+  isSafeScalarJpParam (sccNames : NameSet) (p : FVarId) (c : Code .impure) : CompilerM Bool := do
+    match c with
+    | .let ld k =>
+      let ok ← match ld.value with
+        | .sproj _ _ _ | .uproj _ _ | .oproj _ _ | .lit _ | .erased => pure true
+        | .fap fn args =>
+          let mut allOk := true
+          for h : i in 0...args.size do
+            if args[i] == .fvar p then
+              unless (← canBorrowStackArg sccNames fn i (some args.size)) do
+                allOk := false
+          pure allOk
+        | .ctor _ args | .pap _ args => pure (!args.any (· == .fvar p))
+        | .fvar f args | .reuse f _ _ args => pure (f != p && !args.any (· == .fvar p))
+        | .reset _ y | .isShared y | .box _ y | .unbox y => pure (y != p)
+      if !ok then return false
+      isSafeScalarJpParam sccNames p k
+    | .jp jd k =>
+      if jd.params.any (·.fvarId == p) then return false
+      if !(← isSafeScalarJpParam sccNames p jd.value) then return false
+      isSafeScalarJpParam sccNames p k
+    | .jmp _ args => return !args.any (· == .fvar p)
+    | .cases cs =>
+      if cs.discr == p then return false
+      for alt in cs.alts do
+        if !(← isSafeScalarJpParam sccNames p alt.getCode) then return false
+      return true
+    | .oset x _ y k =>
+      if x == p || y == .fvar p then return false
+      isSafeScalarJpParam sccNames p k
+    | .uset x _ y k | .sset x _ _ y _ k =>
+      if x == p || y == p then return false
+      isSafeScalarJpParam sccNames p k
+    | .setTag x _ k | .inc x _ _ _ k =>
+      if x == p then return false
+      isSafeScalarJpParam sccNames p k
+    | .dec x n _ _ _ k =>
+      if x == p && n != 1 then return false
+      isSafeScalarJpParam sccNames p k
+    | .del _ k => isSafeScalarJpParam sccNames p k
+    | .return r => return r != p
+    | .unreach _ => return true
+
+  collectSafeScalarJpParams (sccNames : NameSet) (c : Code .impure)
+      (acc : Std.HashMap FVarId (Array Nat)) :
+      CompilerM (Std.HashMap FVarId (Array Nat)) := do
+    match c with
+    | .jp jd k =>
+      let mut acc := acc
+      if !codeJumpsTo jd.fvarId jd.value then
+        let mut safeIdxs : Array Nat := #[]
+        for h : i in 0...jd.params.size do
+          let p := jd.params[i]
+          if p.type.isObj then
+            if ← isSafeScalarJpParam sccNames p.fvarId jd.value then
+              safeIdxs := safeIdxs.push i
+        if !safeIdxs.isEmpty then
+          acc := acc.insert jd.fvarId safeIdxs
+      acc ← collectSafeScalarJpParams sccNames jd.value acc
+      collectSafeScalarJpParams sccNames k acc
+    | .let _ k | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. | .setTag (k := k) ..
+    | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. =>
+      collectSafeScalarJpParams sccNames k acc
+    | .cases cs =>
+      cs.alts.foldlM (init := acc) fun a alt => collectSafeScalarJpParams sccNames alt.getCode a
+    | .return .. | .jmp .. | .unreach .. => return acc
   collectCandidates (env : Environment) (allowRecDecl : Bool) (c : Code .impure)
       (ordered : Array (FVarId × CtorInfo)) (acc : Std.HashMap FVarId CtorInfo)
       (seen : FVarIdSet) (dup : Bool) :
@@ -826,7 +906,7 @@ where
       Std.HashMap FVarId CtorInfo :=
     args.foldl eraseArg m
 
-  pruneEscaping (sccNames : NameSet) (c : Code .impure)
+  pruneEscaping (sccNames : NameSet) (roJpParams : Std.HashMap FVarId (Array Nat)) (c : Code .impure)
       (cands : Std.HashMap FVarId CtorInfo) : CompilerM (Std.HashMap FVarId CtorInfo) := do
     if cands.isEmpty then
       return cands
@@ -852,30 +932,37 @@ where
         cands := eraseArgs cands args
       | .fvar f args =>
         cands := eraseArgs (cands.erase f) args
-      pruneEscaping sccNames k cands
+      pruneEscaping sccNames roJpParams k cands
     | .jp jpDecl k =>
-      let cands ← pruneEscaping sccNames jpDecl.value cands
-      pruneEscaping sccNames k cands
-    | .jmp _ args =>
-      return eraseArgs cands args
+      let cands ← pruneEscaping sccNames roJpParams jpDecl.value cands
+      pruneEscaping sccNames roJpParams k cands
+    | .jmp j args =>
+      let safeIdxs := roJpParams[j]?.getD #[]
+      let mut cands := cands
+      for h : i in 0...args.size do
+        if let .fvar x := args[i] then
+          if let some info := cands[x]? then
+            unless info.size == 0 && safeIdxs.contains i do
+              cands := cands.erase x
+      return cands
     | .cases cs =>
       cs.alts.foldlM (init := cands) fun acc alt =>
-        pruneEscaping sccNames alt.getCode acc
+        pruneEscaping sccNames roJpParams alt.getCode acc
     | .return x =>
       return cands.erase x
     | .unreach _ =>
       return cands
     | .oset _ _ y k =>
-      pruneEscaping sccNames k (eraseArg cands y)
+      pruneEscaping sccNames roJpParams k (eraseArg cands y)
     | .uset _ _ y k | .sset _ _ _ y _ k =>
-      pruneEscaping sccNames k (cands.erase y)
+      pruneEscaping sccNames roJpParams k (cands.erase y)
     | .setTag _ _ k | .del _ k =>
-      pruneEscaping sccNames k cands
+      pruneEscaping sccNames roJpParams k cands
     | .inc x _ _ _ k =>
-      pruneEscaping sccNames k (cands.erase x)
+      pruneEscaping sccNames roJpParams k (cands.erase x)
     | .dec x n _ _ _ k =>
       let cands := if n == 1 then cands else cands.erase x
-      pruneEscaping sccNames k cands
+      pruneEscaping sccNames roJpParams k cands
 
 /-- Stamp `.stackLocal` ownership onto every `LetDecl` in `code` contained in `promoted`. -/
 partial def applyStackLocals (declName : Name) (promoted : Std.HashMap FVarId CtorInfo)

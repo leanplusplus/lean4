@@ -4,4 +4,6 @@ probe3=(40007, true)
 spin1=128
 spin2=554050781186
 while=9740928
+sliceJp=527168
+heapProd=10
 AB_MATCH=OK
