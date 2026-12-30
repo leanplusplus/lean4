@@ -1246,14 +1246,21 @@ def paramsWithoutErased (ps : Array (Param .impure)) :=
   ps.filter (!·.type.isErased)
 
 def emitFnDecls : EmitM Unit := do
+  let env ← getEnv
   (← getOtherModuleDecls).forM fun sig => do
-    match getExternNameFor (← getEnv) `c sig.name with
-    | some externName => emitExternDecl sig externName
-    | none => emitFnDeclStandard sig true
+    if isExternInline env sig.name then
+      pure ()
+    else
+      match getExternNameFor env `c sig.name with
+      | some externName => emitExternDecl sig externName
+      | none => emitFnDeclStandard sig true
   (← getLocalDecls).forM fun decl => do
-    match getExternNameFor (← getEnv) `c decl.name with
-    | some externName => emitExternDecl decl.toSignature externName
-    | none => emitFnDecl decl false
+    if isExternInline env decl.name then
+      pure ()
+    else
+      match getExternNameFor env `c decl.name with
+      | some externName => emitExternDecl decl.toSignature externName
+      | none => emitFnDecl decl false
 where
   emitExternDecl (sig : Signature .impure) (externName : String) : EmitM Unit := do
     let env ← getEnv
@@ -1768,9 +1775,9 @@ where
       return ()
     let some sig ← getImpureSignature? fn | unreachable!
     let ps := sig.params
-    withEmitAssignment do
-      match getExternAttrData? (← getEnv) fn |>.bind (getExternEntryFor · `c) with
-      | some (.standard _ cfn) =>
+    match getExternAttrData? (← getEnv) fn |>.bind getCExternEntryFor with
+    | some (.standard _ cfn) =>
+      withEmitAssignment do
         let cfn :=
           if ctx.canElideUniqueChecks && ctx.uniqueMutSites.contains decl.fvarId then
             (uniqueArrayExternName? cfn).getD cfn
@@ -1785,9 +1792,24 @@ where
           if i > 0 then emit ", "
           emit args[i]
         emit ")"
-      | some (.inline _ pat) =>
-        emit (expandExternPattern pat (← toStringArgs args))
-      | some .opaque | none =>
+    | some (.inline _ pat) =>
+      let trimmed := pat.trimAscii.toString
+      let isStmt := trimmed.contains '\n' || trimmed.contains ';' || trimmed.startsWith "#"
+      if isStmt then
+        let resName ← EmitToString.toEmitString decl.binderName
+        let (expanded, usedRes) := expandExternPatternWithResult pat (← toStringArgs args) (some resName)
+        emitLn expanded
+        if !usedRes then
+          emitLhs decl.binderName
+          if decl.type.isScalar then
+            emitLn "0;"
+          else
+            emitLn "lean_box(0);"
+      else
+        withEmitAssignment do
+          emit (expandExternPattern pat (← toStringArgs args))
+    | some .opaque | none =>
+      withEmitAssignment do
         emitLeanFunReference decl.type fn
         if args.size > 0 then
           let (_, args) :=
@@ -1795,7 +1817,7 @@ where
               |>.filter (fun (p, _) => !p.type.isVoid)
               |>.unzip
           emit "("; emitArgs args; emit ")"
-      | _ => throwError s!"failed to emit extern application '{fn}'"
+    | _ => throwError s!"failed to emit extern application '{fn}'"
 
   emitPap (fn : Name) (args : Array (Arg .impure)) : EmitM Unit := do
     let some sig ← getImpureSignature? fn | unreachable!
@@ -2364,8 +2386,8 @@ def isPureScalarOrProjLet (env : Environment) (decl : LetDecl .impure) : Bool :=
     else if args.isEmpty && !isExtern env fn then
       true
     else
-      match getExternAttrData? env fn |>.bind (getExternEntryFor · `c) with
-      | some (.inline _ _) => true
+      match getExternAttrData? env fn |>.bind getCExternEntryFor with
+      | some (.inline `c _) => true
       | some (.standard _ cfn) => isInlineScalarExternC cfn
       | _ => false
   | _ => false
