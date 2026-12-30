@@ -933,6 +933,15 @@ partial def buildCalleePlan (env : Environment) (decl : Decl .impure) (shape : U
       elidedScalarWrites := elidedScalarWrites.insert fv
   -- Avoid unboxing pure identity/forwarding functions that never construct or forward an unboxed value.
   if !hasDirectUnbox then none
+  -- If any candidate call with `knownShared` was dropped (e.g. forwarded or non-elided ctor),
+  -- re-run excluding those calls so `scanCalleeCode`'s `allKnownShared` matches `EmitC`'s
+  -- `unboxKnownShared` 1-to-1 (preventing `emitJmp` from reaching a skipped `jmp` branch).
+  let droppedWithShared := candCalls.filter fun uc =>
+    !uc.knownShared.isEmpty &&
+    (forwardedCalls.contains uc.callLetId || !uc.ctorConsumers.all (elidedLets.contains ·))
+  if !droppedWithShared.isEmpty then
+    let nextSkip := droppedWithShared.foldl (init := skipCallerCallIds) fun s uc => s.insert uc.callLetId
+    return ← buildCalleePlan env decl shape nextSkip
   -- Keep only caller calls that don't overlap `forwardedCalls` and whose `ctorConsumers` were ALL elided.
   let activeCallerCalls := candCalls.filter fun uc =>
     !forwardedCalls.contains uc.callLetId &&
