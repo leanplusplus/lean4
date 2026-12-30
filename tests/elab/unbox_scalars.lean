@@ -42,6 +42,15 @@ structure ScalarTriple where
 @[noinline] def mkScalarTriple (x : UInt32) : BaseIO ScalarTriple := do
   return { a := x + 1, b := (x &&& 0xFFFF).toUInt16, c := (x &&& 1) == 1 }
 
+@[noinline] def probeEarlyReturn (base : UInt32) (target : UInt32) : BaseIO (UInt16 × Bool) := do
+  for i in [:8] do
+    let idx := (base + i.toUInt32) &&& 1023
+    if idx == target then
+      return ((40000 + idx).toUInt16, false)
+    if idx == target + 1 then
+      return ((40000 + idx).toUInt16, true)
+  return ((40000 + base).toUInt16, true)
+
 @[noinline] def callAllUnboxed (key : UInt32) (flag : Bool) (n : UInt64) : BaseIO UInt64 := do
   let (ok, isNew) ← translatePkt key flag
   let (c1, c2, odd) ← benchCounters n
@@ -83,6 +92,16 @@ set_option compiler.unboxScalars false in
   return { a := x + 1, b := (x &&& 0xFFFF).toUInt16, c := (x &&& 1) == 1 }
 
 set_option compiler.unboxScalars false in
+@[noinline] def probeEarlyReturnBoxed (base : UInt32) (target : UInt32) : BaseIO (UInt16 × Bool) := do
+  for i in [:8] do
+    let idx := (base + i.toUInt32) &&& 1023
+    if idx == target then
+      return ((40000 + idx).toUInt16, false)
+    if idx == target + 1 then
+      return ((40000 + idx).toUInt16, true)
+  return ((40000 + base).toUInt16, true)
+
+set_option compiler.unboxScalars false in
 @[noinline] def callAllBoxed (key : UInt32) (flag : Bool) (n : UInt64) : BaseIO UInt64 := do
   let (ok, isNew) ← translatePktBoxed key flag
   let (c1, c2, odd) ← benchCountersBoxed n
@@ -120,6 +139,7 @@ private def countSubstr (haystack needle : String) : Nat :=
   assert! (UnboxScalars.getUnboxReturnShape? env ``translatePkt).isSome
   assert! (UnboxScalars.getUnboxReturnShape? env ``benchCounters).isSome
   assert! (UnboxScalars.getUnboxReturnShape? env ``mkScalarTriple).isSome
+  assert! (UnboxScalars.getUnboxReturnShape? env ``probeEarlyReturn).isSome
   assert! (UnboxScalars.getUnboxReturnShape? env ``lookupPortBoxed).isNone
   assert! (UnboxScalars.getUnboxReturnShape? env ``translatePktBoxed).isNone
   assert! (UnboxScalars.getUnboxReturnShape? env ``benchCountersBoxed).isNone
@@ -134,6 +154,7 @@ private def countSubstr (haystack needle : String) : Nat :=
   assert! countSubstr cCode "_lean_ur_u8_u8" > 0
   assert! countSubstr cCode "_lean_ur_u64_u64_u8" > 0
   assert! countSubstr cCode "_lean_ur_u32_u16_u8" > 0
+  assert! countSubstr cCode "_lean_ur_u8_u16_u8" > 0
 
   -- Verify 0 `lean_alloc_ctor` and 0 `lean_box_uint` inside every `___unbox` callee and `callAllUnboxed`
   for fnSig in [
@@ -141,6 +162,7 @@ private def countSubstr (haystack needle : String) : Nat :=
     "l_translatePkt___unbox(",
     "l_benchCounters___unbox(",
     "l_mkScalarTriple___unbox(",
+    "l_probeEarlyReturn___unbox(",
     "l_callAllUnboxed("
   ] do
     let some body := extractFnBody cCode fnSig
@@ -179,3 +201,7 @@ private def countSubstr (haystack needle : String) : Nat :=
         assert! ok1 == ok2 && n1 == n2
   let arr ← escapingStore 1234 true
   assert! arr == #[(1234, true)]
+  for (base, tgt) in [(10, 13), (10, 100), (1020, 2)] do
+    let r1 ← probeEarlyReturn base tgt
+    let r2 ← probeEarlyReturnBoxed base tgt
+    assert! r1 == r2

@@ -83,6 +83,25 @@ set_option compiler.unboxScalars false in
   let p ← lookupPort key flag
   return #[p]
 
+@[noinline] def probeEarlyReturn (base : UInt32) (target : UInt32) : BaseIO (UInt16 × Bool) := do
+  for i in [:8] do
+    let idx := (base + i.toUInt32) &&& 1023
+    if idx == target then
+      return ((40000 + idx).toUInt16, false)
+    if idx == target + 1 then
+      return ((40000 + idx).toUInt16, true)
+  return ((40000 + base).toUInt16, true)
+
+set_option compiler.unboxScalars false in
+@[noinline] def probeEarlyReturnBoxed (base : UInt32) (target : UInt32) : BaseIO (UInt16 × Bool) := do
+  for i in [:8] do
+    let idx := (base + i.toUInt32) &&& 1023
+    if idx == target then
+      return ((40000 + idx).toUInt16, false)
+    if idx == target + 1 then
+      return ((40000 + idx).toUInt16, true)
+  return ((40000 + base).toUInt16, true)
+
 def main : IO Unit := do
   let mut checksum : UInt64 := 0
   for key in [0, 1, 42, 0x12345, 0xFFFFFFFF] do
@@ -104,4 +123,9 @@ def main : IO Unit := do
   let arr ← escapingStore 1234 true
   if arr != #[(1234, true)] then
     throw <| IO.userError "escapingStore mismatch"
+  for (base, tgt) in [(10, 13), (10, 100), (1020, 2)] do
+    let (p1, n1) ← probeEarlyReturn base tgt
+    let (p2, n2) ← probeEarlyReturnBoxed base tgt
+    if p1 != p2 || n1 != n2 then
+      throw <| IO.userError s!"probeEarlyReturn mismatch for ({base}, {tgt})"
   IO.println s!"ok checksum={checksum}"
