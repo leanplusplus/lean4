@@ -74,3 +74,22 @@ private def mkMachO64Hdr (cputype filetype : Nat) : ByteArray :=
     assert! !(← isMachO64Arm64Binary pX86Mach)
     assert! !(← isMachO64Arm64Binary pTrunc)
     assert! !(← isElf64X86Binary pExec)
+
+-- `secretKeepSymbolLinkArgs`: every manifest `@[secret]` symbol is pinned with `-Wl,-u` (Mach-O adds
+-- the leading `_`) so `-Wl,-dead_strip` cannot drop unreferenced secret symbols before `sail-audit`.
+#eval show IO Unit from do
+  let dir ← IO.FS.createTempDir
+  let m1 := dir / "A.secret.json"
+  let m2 := dir / "B.secret.json"
+  IO.FS.writeFile m1 "{\"isa\":\"auto\",\"symbols\":[{\"symbol\":\"lp_pkg_Secret_selectBit\"},{\"symbol\":\"lp_pkg_Secret_ctEq4\"}]}"
+  IO.FS.writeFile m2 "{\"isa\":\"auto\",\"symbols\":[{\"symbol\":\"lp_pkg_Secret_selectBit\"}]}"
+  let res ← (secretKeepSymbolLinkArgs #[m1, m2, dir / "missing.secret.json"]).toBaseIO
+  let some args := res | throw <| IO.userError "secretKeepSymbolLinkArgs failed"
+  let pre := if System.Platform.isWindows then none
+    else some (if System.Platform.isOSX then "_" else "")
+  match pre with
+  | none => unless args.isEmpty do throw <| IO.userError s!"expected no args on Windows, got {args}"
+  | some p =>
+    let expected := #[s!"-Wl,-u,{p}lp_pkg_Secret_selectBit", s!"-Wl,-u,{p}lp_pkg_Secret_ctEq4"]
+    unless args == expected do throw <| IO.userError s!"unexpected keep args {args}"
+  IO.FS.removeDirAll dir

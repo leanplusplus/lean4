@@ -29,6 +29,13 @@ def extract_c_fn(src: str, fn_name: str) -> str:
                 return src[m.start():j + 1]
     raise AssertionError(f"unterminated C function {fn_name}")
 
+def extract_c_fn_impl(src: str, fn_name: str) -> str:
+    unbox_name = f"{fn_name}___unbox"
+    unbox_pat = re.compile(rf"LEAN_EXPORT\s+[^\n;{{}}]*\b{re.escape(unbox_name)}\s*\([^)]*\)\s*\{{")
+    if unbox_pat.search(src):
+        return extract_c_fn(src, unbox_name)
+    return extract_c_fn(src, fn_name)
+
 # Positive `@*` struct update paths: MUST elide `lean_is_exclusive` and `lean_alloc_ctor`!
 positive_fns = [
     "lean_test_u25_unique_box_update",
@@ -38,7 +45,7 @@ positive_fns = [
 ]
 
 for fn in positive_fns:
-    body = extract_c_fn(c_src, fn)
+    body = extract_c_fn_impl(c_src, fn)
     assert "lean_is_exclusive" not in body, f"{fn}: unexpected lean_is_exclusive on @* path:\n{body}"
     assert "lean_alloc_ctor" not in body, f"{fn}: unexpected fallback lean_alloc_ctor on @* path:\n{body}"
 
@@ -51,7 +58,7 @@ negative_checked_reset_fns = [
 ]
 
 for fn in negative_checked_reset_fns:
-    body = extract_c_fn(c_src, fn)
+    body = extract_c_fn_impl(c_src, fn)
     assert "lean_is_exclusive(" in body, f"{fn}: missing runtime lean_is_exclusive check:\n{body}"
     assert "lean_alloc_ctor(0, 0, 16)" in body, f"{fn}: missing fallback PlainBox lean_alloc_ctor:\n{body}"
 
@@ -62,7 +69,7 @@ negative_fresh_alloc_fns = [
 ]
 
 for fn in negative_fresh_alloc_fns:
-    body = extract_c_fn(c_src, fn)
+    body = extract_c_fn_impl(c_src, fn)
     assert "lean_alloc_ctor(0, 0, 16)" in body, f"{fn}: missing fresh PlainBox lean_alloc_ctor:\n{body}"
     assert not re.search(r"lean_ctor_set_uint64\(\s*v_p_", body), f"{fn}: unexpected in-place mutation of captured v_p:\n{body}"
 PY

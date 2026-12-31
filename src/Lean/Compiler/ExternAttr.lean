@@ -72,6 +72,28 @@ builtin_initialize externAttr : ParametricAttribute ExternAttrData ←
         compileDecls #[declName]
   }
 
+builtin_initialize
+  registerBuiltinAttribute {
+    name := `extern_inline
+    descr := "inline C template emitted directly into generated C code"
+    applicationTime := .afterTypeChecking
+    add := fun declName stx kind => do
+      if kind != AttributeKind.global then
+        throwError "invalid attribute 'extern_inline', must be global"
+      let str ← match stx[1].isStrLit? with
+        | none     => throwErrorAt stx[1] "string literal expected"
+        | some str => pure str
+      let env ← getEnv
+      match externAttr.setParam env declName { entries := [ ExternEntry.inline `c_inline str ] } with
+      | .ok env =>
+        setEnv env
+        if env.isProjectionFn declName || env.isConstructor declName then
+          if let some (.thmInfo ..) := env.find? declName then
+            return ()
+          compileDecls #[declName]
+      | .error msg => throwError msg
+  }
+
 def getExternAttrData? (env : Environment) (n : Name) : Option ExternAttrData :=
   externAttr.getParam? env n
 
@@ -85,20 +107,35 @@ private def parseOptNum (pattern : String.Slice) (it : pattern.Pos) (r : Nat) : 
     else (it, r)
 termination_by it
 
-def expandExternPatternAux (args : List String) (pattern : String) (it : pattern.Pos) (r : String) : String :=
-  if h : it.IsAtEnd then r
+def expandExternPatternAux (args : List String) (resultVar? : Option String) (pattern : String) (it : pattern.Pos) (r : String) (usedRes : Bool) : String × Bool :=
+  if h : it.IsAtEnd then (r, usedRes)
   else let c := it.get h
-    if c ≠ '#' then expandExternPatternAux args pattern (it.next h) (r.push c)
+    if c ≠ '#' then expandExternPatternAux args resultVar? pattern (it.next h) (r.push c) usedRes
     else
       let it₁      := it.next h
       let (it₂, j) := parseOptNum (pattern.sliceFrom it₁) (String.Slice.startPos _) 0
-      let j       := j-1
-      have : it < String.Pos.ofSliceFrom it₂ := Std.lt_of_lt_of_le String.Pos.lt_next String.Pos.le_ofSliceFrom
-      expandExternPatternAux args pattern (String.Pos.ofSliceFrom it₂) (r ++ args.getD j "")
+      let nextPos  := String.Pos.ofSliceFrom it₂
+      if nextPos == it₁ then
+        -- Preserve literal `#` when not followed by a digit (e.g. C preprocessor `#if`/`#endif`).
+        have : it < it₁ := String.Pos.lt_next
+        expandExternPatternAux args resultVar? pattern it₁ (r.push '#') usedRes
+      else
+        let (subst, usedRes') :=
+          if j == 0 then
+            match resultVar? with
+            | some resVar => (resVar, true)
+            | none        => (args.getD 0 "", usedRes)
+          else
+            (args.getD (j - 1) "", usedRes)
+        have : it < nextPos := Std.lt_of_lt_of_le String.Pos.lt_next String.Pos.le_ofSliceFrom
+        expandExternPatternAux args resultVar? pattern nextPos (r ++ subst) usedRes'
 termination_by it
 
+def expandExternPatternWithResult (pattern : String) (args : List String) (resultVar? : Option String := none) : String × Bool :=
+  expandExternPatternAux args resultVar? pattern pattern.startPos "" false
+
 def expandExternPattern (pattern : String) (args : List String) : String :=
-  expandExternPatternAux args pattern pattern.startPos ""
+  (expandExternPatternAux args none pattern pattern.startPos "" false).1
 
 def mkSimpleFnCall (fn : String) (args : List String) : String :=
   fn ++ "(" ++ ((args.intersperse ", ").foldl (·++·) "") ++ ")"
@@ -115,6 +152,16 @@ def getExternEntryForAux (backend : Name) (entries : List ExternEntry) : Option 
 
 def getExternEntryFor (d : ExternAttrData) (backend : Name) : Option ExternEntry :=
   getExternEntryForAux backend d.entries
+
+/-- Lookup the C backend extern entry, preferring `@[extern_inline]` (`c_inline`) over `c`/`all`. -/
+def getCExternEntryFor (d : ExternAttrData) : Option ExternEntry :=
+  d.entries.find? (fun e => e.backend == `c_inline) <|> getExternEntryFor d `c
+
+/-- Returns `true` if `fn` is emitted purely as an inline C template (no C symbol emitted). -/
+def isExternInline (env : Environment) (fn : Name) : Bool :=
+  match getExternAttrData? env fn |>.bind getCExternEntryFor with
+  | some (.inline ..) => true
+  | _ => false
 
 def isExtern (env : Environment) (fn : Name) : Bool :=
   getExternAttrData? env fn |>.isSome

@@ -4103,6 +4103,28 @@ static inline double lean_float_once(double* loc, lean_once_cell_t* tok, double 
     return lean_float_once_cold(loc, tok, init);
 }
 
+static inline lean_object * lean_volatile_fence(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    __asm__ __volatile__("mfence" ::: "memory");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ __volatile__("dmb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+    return lean_box(0);
+}
+
+static inline lean_object * lean_volatile_cpu_pause(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    __asm__ __volatile__("" ::: "memory");
+#endif
+    return lean_box(0);
+}
+
 LEAN_EXPORT lean_object * lean_run_main(lean_object * (*main_fn)(int, char **), int argc, char ** argv);
 
 #ifdef __cplusplus

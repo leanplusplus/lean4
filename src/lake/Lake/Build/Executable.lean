@@ -26,8 +26,11 @@ def LeanExe.recBuildExe (self : LeanExe) : FetchM (Job FilePath) :=
     then self.root.linkInfoExport.fetch
     else self.root.linkInfoNoExport.fetch
   infoJob.mapM fun info => do
-    let args := self.exeOnlyLinkArgs ++ info.args
+    let keepArgs ←
+      if self.pkg.bootstrap then pure #[] else secretKeepSymbolLinkArgs info.secretManifests
+    let args := self.exeOnlyLinkArgs ++ info.args ++ keepArgs
     addPureTrace self.exeOnlyLinkArgs "LeanExe.exeOnlyLinkArgs"
+    addPureTrace keepArgs "LeanExe.secretKeepSymbolLinkArgs"
     let exePath ← buildLeanExeSync self.file info.objs info.libs args self.sharedLean
     if !self.pkg.bootstrap then
       finalizeLinkedSecretTarget exePath info.secretManifests self.secretAudit
