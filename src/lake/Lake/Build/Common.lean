@@ -1218,6 +1218,26 @@ public def hasNonEmptySecretManifest (path? : Option FilePath) : LogIO Bool := d
   let syms ← readSecretManifestSymbols path
   return !syms.isEmpty
 
+/--
+Linker arguments forcing every `@[secret]` symbol listed in `manifestFiles` to be retained in the
+linked output (`-Wl,-u,_<sym>` on Mach-O, `-Wl,-u,<sym>` on ELF), so `-Wl,-dead_strip` /
+`--gc-sections` cannot strip symbols that the post-link `sail-audit` is required to verify.
+Returns `#[]` on Windows or when no manifest lists a symbol.
+-/
+public def secretKeepSymbolLinkArgs (manifestFiles : Array FilePath) : LogIO (Array String) := do
+  if Platform.isWindows then return #[]
+  let mut seen : Std.HashSet String := ∅
+  let mut args : Array String := #[]
+  for mf in manifestFiles do
+    if (← mf.pathExists) then
+      for symJson in (← readSecretManifestSymbols mf) do
+        if let .ok nm := symJson.getObjValAs? String "symbol" then
+          unless nm.isEmpty || seen.contains nm do
+            seen := seen.insert nm
+            let linkName := if Platform.isOSX then "_" ++ nm else nm
+            args := args.push s!"-Wl,-u,{linkName}"
+  return args
+
 /-- Merge per-module `.secret.json` manifests into `outFile`, deduplicating symbols by `"symbol"` name.
 Returns `some outFile` when at least one `@[secret]` symbol is present, or `none` otherwise. -/
 public def mergeSecretManifests (outFile : FilePath) (manifestFiles : Array FilePath) : LogIO (Option FilePath) := do

@@ -39,15 +39,20 @@ assert "LEAN_STACK_CTOR(" in borrow_body, f"expected LEAN_STACK_CTOR in packed_b
 assert "lean_alloc_ctor" not in borrow_body, f"unexpected lean_alloc_ctor in packed_borrow:\n{borrow_body}"
 assert "lean_is_exclusive" not in borrow_body, f"unexpected lean_is_exclusive in packed_borrow:\n{borrow_body}"
 
-# 2. All SROA'd loop helpers (`___sroa`) must have ZERO `lean_alloc_ctor`, ZERO `lean_is_exclusive`, ZERO `lean_box_uint64`!
-sroa_helpers = re.findall(r"static\s+(?:void|uint64_t)\s+(\w+___sroa)\s*\([^)]*\)\s*\{", c_src)
-assert len(sroa_helpers) >= 5, f"expected >= 5 ___sroa loop helpers, found {sroa_helpers}"
-for hname in sroa_helpers:
-    hbody = extract_c_fn(c_src, hname, is_static=True)
+# 2. All SROA'd / unboxed loop helpers (`___sroa` or `___scalar___redArg___unbox`) must have ZERO
+#    `lean_alloc_ctor`, ZERO `lean_is_exclusive`, ZERO `lean_box_uint64`, ZERO `lean_unbox_uint64`!
+opt_helpers = re.findall(
+    r"(static|LEAN_EXPORT)\s+(?:void|uint64_t|_lean_ur_\w+)\s+(\w+___(?:sroa|scalar___redArg___unbox))\s*\([^)]*\)\s*\{",
+    c_src,
+)
+assert len(opt_helpers) >= 5, f"expected >= 5 ___sroa / ___scalar___redArg___unbox loop helpers, found {opt_helpers}"
+for kind, hname in opt_helpers:
+    hbody = extract_c_fn(c_src, hname, is_static=(kind == "static"))
     for bad in ("lean_alloc_ctor", "lean_is_exclusive", "lean_box_uint64", "lean_unbox_uint64"):
-        assert bad not in hbody, f"{hname}: unexpected `{bad}` in SROA loop helper:\n{hbody}"
+        assert bad not in hbody, f"{hname}: unexpected `{bad}` in optimized loop helper:\n{hbody}"
 
-# 3. Same-module callers must call `___sroa` directly with ZERO `lean_alloc_ctor`, ZERO `lean_is_exclusive`, ZERO `lean_box_uint64`!
+# 3. Same-module callers must call `___sroa` or `___unbox` directly with ZERO `lean_alloc_ctor`,
+#    ZERO `lean_is_exclusive`, ZERO `lean_box_uint64`, ZERO `lean_unbox_uint64`!
 zero_alloc_callers = [
     "lean_test_s20_packed_tail_caller",
     "lean_test_s20_packed_for_loop",
@@ -58,7 +63,7 @@ zero_alloc_callers = [
 ]
 for fn in zero_alloc_callers:
     body = extract_c_fn(c_src, fn)
-    assert "___sroa(" in body, f"{fn}: expected direct ___sroa call:\n{body}"
+    assert ("___sroa(" in body or "___unbox(" in body), f"{fn}: expected direct ___sroa/___unbox call:\n{body}"
     for bad in ("lean_alloc_ctor", "lean_is_exclusive", "lean_box_uint64", "lean_unbox_uint64"):
         assert bad not in body, f"{fn}: unexpected `{bad}` in caller:\n{body}"
 
