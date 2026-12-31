@@ -36,6 +36,46 @@ register_builtin_option compiler.unique.debug : Bool := {
   descr := "(compiler) keep the run-time markers of `@*` contracts, so that a value wrongly taken to be unique is reported as `shared RC uniq:<declaration>/<binder>`"
 }
 
+register_builtin_option compiler.unique.elideExclusive : Bool := {
+  defValue := false
+  descr := "(compiler) trust `@*` contracts in the code generated for arrays and structures: a write in place to an array or to a structure the check took to be unique does not test the reference count. Off by default, so that a wrong promise (`claim%`, an `@[extern]` or `@[export]` boundary, an error of the check) costs a copy and does not give a wrong value"
+}
+
+register_builtin_option compiler.unique.keepRejected : Bool := {
+  defValue := false
+  descr := "(compiler) for the fuzzers and tests only: still generate code for a definition one of the checks rejected, so that it can be run to compare the verdict with what happens"
+}
+
+/--
+Declarations compiled with `compiler.unique.elideExclusive` in scope. C is emitted once, at the end
+of the module, with the command-line options; `saveImpure` records the decision here, where the
+options of the declaration are the ones in scope.
+-/
+builtin_initialize elideExclusiveExt : EnvExtension (List Name × NameSet) ← mkOrderedDeclSetExt
+
+def elideExclusiveRequested (opts : Options) : Bool :=
+  compiler.unique.elideExclusive.get opts && !compiler.unique.debug.get opts
+
+def markElideExclusive (env : Environment) (declName : Name) : Environment :=
+  elideExclusiveExt.modifyState env fun s => (declName :: s.1, s.2.insert declName)
+
+def mayElideExclusive (env : Environment) (declName : Name) : Bool :=
+  (elideExclusiveExt.getState env).2.contains declName
+
+/-- Binder name of the guard `expandResetReuse` puts before a write in place to a `@*` structure. -/
+def exclusiveGuardName : Name := `exclusiveGuard
+
+/--
+`let exclusiveGuard.n := isShared x`, whose result nobody reads: `x` is unique by a `@*` contract
+and its cell is written in place from here on. The passes after `expandResetReuse` see a read of
+the reference count. The C emitter turns it into `x = lean_ctor_ensure_exclusive(x)`, which
+replaces a cell that some other reference still holds by a copy.
+-/
+def exclusiveGuardTarget? (decl : LetDecl .impure) : Option FVarId :=
+  match decl.value with
+  | .isShared x => if decl.binderName.getPrefix == exclusiveGuardName then some x else none
+  | _ => none
+
 /-- Wrap every `return` of the function itself, not of a local function, in the result marker. -/
 private partial def markReturns (tag : Tag) (code : Code .pure) : CompilerM (Code .pure) := do
   match code with
@@ -187,6 +227,8 @@ def stripMarkers (decl : Decl .pure) : CompilerM (Decl .pure) :=
 
 private structure StampState where
   jpIncoming : FVarIdMap (Array Bool) := {}
+  /-- The same, counting the arguments that are unique where they are used (`uniqueAtUse`). -/
+  jpIncomingUse : FVarIdMap (Array Bool) := {}
 
 private def arityInBatchOrEnv? (batchArity : NameMap Nat) (f : Name) : CompilerM (Option Nat) := do
   if let some n := batchArity.find? f then return some n
@@ -207,63 +249,92 @@ private def hasUniqueReturn (declResultUnique : NameSet) (batchArity : NameMap N
     if c.params.size == numArgs && c.result.mark == .hard then return true
   return false
 
-private partial def stampCode (uniqueLets : FVarIdSet) (declResultUnique : NameSet)
-    (batchArity : NameMap Nat) (uniqueVars : FVarIdSet) (strs : FVarIdMap String)
+/--
+Whether the binding `decl` holds a unique value, given the `let`s the check vouches for (`lets`)
+and the variables already found unique (`vars`). Asked twice for each binding: with the bindings
+that were the only reference where they were bound, and with all a demand relied on.
+-/
+private def letIsUnique (lets vars : FVarIdSet) (declResultUnique : NameSet)
+    (batchArity : NameMap Nat) (strs : FVarIdMap String) (decl : LetDecl .pure) : CompilerM Bool := do
+  if isScalarType decl.type || decl.type.isErased then return false
+  if decl.isUnique || lets.contains decl.fvarId then return true
+  match decl.value with
+  | .const f _ args =>
+    if f == ``dbgTraceIfShared then
+      match args with
+      | #[_, .fvar tagVar, .fvar y] =>
+        let isClaim := (strs.get? tagVar).any (·.startsWith "claim:")
+        return isClaim || vars.contains y
+      | _ => return false
+    else if args.isEmpty then
+      return false
+    else if (← getEnv).find? f matches some (.ctorInfo _) then
+      return false
+    else
+      hasUniqueReturn declResultUnique batchArity f args.size
+  | .proj typeName idx struct =>
+    if vars.contains struct then
+      let layout? ← getLayout? typeName
+      return (layout?.bind fun l => (l.ctors[0]?.bind (l.fields? ·.1))).any
+        fun fs => fs[idx]? matches some (.marked _)
+    else return false
+  | .fvar y #[] => return vars.contains y
+  | _ => return false
+
+/--
+Stamp the bindings of `code`. `uniqueLets` are the `let`s that were the only reference to their
+value where they were bound, `useLets` all the `let`s a demand relied on; `uniqueVars` and
+`useVars` are the variables found unique so far in the one sense and in the other. A binding that
+is unique only in the second sense is stamped `uniqueAtUse`: the check after reference counting
+reads it as unique, and no pass writes in place on the strength of it.
+-/
+private partial def stampCode (uniqueLets useLets : FVarIdSet) (declResultUnique : NameSet)
+    (batchArity : NameMap Nat) (uniqueVars useVars : FVarIdSet) (strs : FVarIdMap String)
     (code : Code .pure) : StateRefT StampState CompilerM (Code .pure) := do
   match code with
   | .let decl k =>
     let strs := match decl.value with
       | .lit (.str s) => strs.insert decl.fvarId s
       | _ => strs
-    let canBeUnique := !isScalarType decl.type && !decl.type.isErased
-    let isUniq ← if !canBeUnique then pure false
-      else if decl.isUnique || uniqueLets.contains decl.fvarId then pure true
-      else match decl.value with
-        | .const f _ args =>
-          if f == ``dbgTraceIfShared then
-            match args with
-            | #[_, .fvar tagVar, .fvar y] =>
-              let isClaim := (strs.get? tagVar).any (·.startsWith "claim:")
-              pure (isClaim || uniqueVars.contains y)
-            | _ => pure false
-          else if args.isEmpty then
-            pure false
-          else if (← getEnv).find? f matches some (.ctorInfo _) then
-            pure false
-          else
-            hasUniqueReturn declResultUnique batchArity f args.size
-        | .proj typeName idx struct =>
-          if uniqueVars.contains struct then
-            let layout? ← getLayout? typeName
-            let isMarkedField := (layout?.bind fun l => (l.ctors[0]?.bind (l.fields? ·.1))).any
-              fun fs => fs[idx]? matches some (.marked _)
-            pure isMarkedField
-          else pure false
-        | .fvar y #[] => pure (uniqueVars.contains y)
-        | _ => pure false
-    let decl ← if isUniq then decl.updateOwn .unique else pure decl
+    let isUniq ← letIsUnique uniqueLets uniqueVars declResultUnique batchArity strs decl
+    let isUse ← if isUniq then pure true
+      else letIsUnique useLets useVars declResultUnique batchArity strs decl
+    let decl ← if isUniq then decl.updateOwn .unique
+      else if isUse then decl.updateOwn .uniqueAtUse
+      else pure decl
     let uniqueVars := if decl.isUnique then uniqueVars.insert decl.fvarId else uniqueVars
-    return code.updateLet! decl (← stampCode uniqueLets declResultUnique batchArity uniqueVars strs k)
+    let useVars := if decl.isUniqueAtUse then useVars.insert decl.fvarId else useVars
+    return code.updateLet! decl
+      (← stampCode uniqueLets useLets declResultUnique batchArity uniqueVars useVars strs k)
   | .fun fdecl k =>
-    let val ← stampCode uniqueLets declResultUnique batchArity {} strs fdecl.value
+    let val ← stampCode uniqueLets useLets declResultUnique batchArity {} {} strs fdecl.value
     let fdecl ← fdecl.updateValue val
-    return code.updateFun! fdecl (← stampCode uniqueLets declResultUnique batchArity uniqueVars strs k)
+    return code.updateFun! fdecl
+      (← stampCode uniqueLets useLets declResultUnique batchArity uniqueVars useVars strs k)
   | .jp jdecl k =>
-    let k ← stampCode uniqueLets declResultUnique batchArity uniqueVars strs k
+    let k ← stampCode uniqueLets useLets declResultUnique batchArity uniqueVars useVars strs k
     let incoming? := (← get).jpIncoming.get? jdecl.fvarId
-    modify fun s => { s with jpIncoming := s.jpIncoming.erase jdecl.fvarId }
+    let incomingUse? := (← get).jpIncomingUse.get? jdecl.fvarId
+    modify fun s => { s with
+      jpIncoming := s.jpIncoming.erase jdecl.fvarId
+      jpIncomingUse := s.jpIncomingUse.erase jdecl.fvarId }
     let mut jpParams := jdecl.params
     let mut jpUniqueVars := uniqueVars
+    let mut jpUseVars := useVars
     for i in *...jpParams.size do
       let p := jpParams[i]!
+      let canBeUnique := !p.borrow && !isScalarType p.type && !p.type.isErased
       let allArgsUniq := incoming?.any (·[i]?.getD false)
-      let p ← if !p.borrow && !isScalarType p.type && !p.type.isErased && (p.isUnique || allArgsUniq) then
-          p.updateOwn .unique
+      let allArgsUse := incomingUse?.any (·[i]?.getD false)
+      let p ← if canBeUnique && (p.isUnique || allArgsUniq) then p.updateOwn .unique
+        else if canBeUnique && allArgsUse then p.updateOwn .uniqueAtUse
         else pure p
       jpParams := jpParams.set! i p
       if p.isUnique then
         jpUniqueVars := jpUniqueVars.insert p.fvarId
-    let val ← stampCode uniqueLets declResultUnique batchArity jpUniqueVars strs jdecl.value
+      if p.isUniqueAtUse then
+        jpUseVars := jpUseVars.insert p.fvarId
+    let val ← stampCode uniqueLets useLets declResultUnique batchArity jpUniqueVars jpUseVars strs jdecl.value
     let jdecl ← jdecl.update jdecl.type jpParams val
     return code.updateFun! jdecl k
   | .jmp j args =>
@@ -271,38 +342,49 @@ private partial def stampCode (uniqueLets : FVarIdSet) (declResultUnique : NameS
     for a in args do
       if let .fvar x := a then
         argCounts := argCounts.insert x (argCounts.getD x 0 + 1)
-    let cur := args.map fun
-      | .fvar x => uniqueVars.contains x && argCounts.getD x 0 == 1
+    let uniqueIn (vars : FVarIdSet) : Array Bool := args.map fun
+      | .fvar x => vars.contains x && argCounts.getD x 0 == 1
       | _ => false
-    modify fun s =>
-      let merged := match s.jpIncoming.get? j with
-        | some prev => prev.mapIdx fun i b => b && cur.getD i false
-        | none => cur
-      { s with jpIncoming := s.jpIncoming.insert j merged }
+    let cur := uniqueIn uniqueVars
+    let curUse := uniqueIn useVars
+    let merge (m : FVarIdMap (Array Bool)) (cur : Array Bool) : FVarIdMap (Array Bool) :=
+      match m.get? j with
+      | some prev => m.insert j (prev.mapIdx fun i b => b && cur.getD i false)
+      | none => m.insert j cur
+    modify fun s => { s with
+      jpIncoming := merge s.jpIncoming cur
+      jpIncomingUse := merge s.jpIncomingUse curUse }
     return code
   | .cases c =>
     let layout? ← getLayout? c.typeName
     let discrUniq := uniqueVars.contains c.discr
+    let discrUse := useVars.contains c.discr
     let alts ← c.alts.mapM fun alt => do
       match alt with
       | .alt ctorName params k =>
-        let fields? := if discrUniq then layout?.bind (·.fields? ctorName) else none
+        let fields? := if discrUse then layout?.bind (·.fields? ctorName) else none
         let mut params := params
         let mut altUniqueVars := uniqueVars
+        let mut altUseVars := useVars
         for j in *...params.size do
           let p := params[j]!
+          let canBeUnique := !p.borrow && !isScalarType p.type && !p.type.isErased
           let isMarked := fields?.any (·[j]? matches some (.marked _))
-          let p ← if !p.borrow && !isScalarType p.type && !p.type.isErased &&
-              (p.isUnique || isMarked || uniqueLets.contains p.fvarId) then
+          let p ← if canBeUnique &&
+              (p.isUnique || (discrUniq && isMarked) || uniqueLets.contains p.fvarId) then
               p.updateOwn .unique
+            else if canBeUnique && (isMarked || useLets.contains p.fvarId) then
+              p.updateOwn .uniqueAtUse
             else pure p
           params := params.set! j p
           if p.isUnique then
             altUniqueVars := altUniqueVars.insert p.fvarId
-        let k ← stampCode uniqueLets declResultUnique batchArity altUniqueVars strs k
+          if p.isUniqueAtUse then
+            altUseVars := altUseVars.insert p.fvarId
+        let k ← stampCode uniqueLets useLets declResultUnique batchArity altUniqueVars altUseVars strs k
         return .alt ctorName params k
       | .default k =>
-        return .default (← stampCode uniqueLets declResultUnique batchArity uniqueVars strs k)
+        return .default (← stampCode uniqueLets useLets declResultUnique batchArity uniqueVars useVars strs k)
     return code.updateAlts! alts
   | .return _ | .unreach _ => return code
 
@@ -325,7 +407,7 @@ private partial def stampReliedOnly (relied : FVarIdSet) (code : Code .pure) : C
     return code.updateAlts! alts
   | .jmp .. | .return _ | .unreach _ => return code
 
-private def stampOwnership (res : BatchOwnership) (uniqueLets : FVarIdSet)
+private def stampOwnership (res : BatchOwnership) (uniqueLets useLets : FVarIdSet)
     (sccs : Array (Array (Decl .pure))) : CompilerM (Array (Array (Decl .pure))) := do
   let env ← getEnv
   let mut batchArity : NameMap Nat := {}
@@ -383,7 +465,7 @@ private def stampOwnership (res : BatchOwnership) (uniqueLets : FVarIdSet)
     let resultOwn := if declResultUnique.contains decl.name then .unique else decl.resultOwn
     let value ← match decl.value with
       | .code code =>
-        let (code, _) ← (stampCode uniqueLets declResultUnique batchArity uniqueVars {} code).run {}
+        let (code, _) ← (stampCode uniqueLets useLets declResultUnique batchArity uniqueVars uniqueVars {} code).run {}
         pure (.code code)
       | v => pure v
     return { decl with params, resultOwn, value }
@@ -407,6 +489,14 @@ def checkAndStrip (sccs : Array (Array (Decl .pure))) : CompilerM (Array (Array 
           sccOut := sccOut.push decl'
         out := out.push sccOut
       pure out
-  stampOwnership res uniqueLets sccs
+  -- Everything a demand relied on stays where it is, and is stamped. What was the only reference
+  -- where it was bound is stamped `unique`; the rest `uniqueAtUse`, which the check after
+  -- reference counting reads as unique and which licenses no write in place. The sets are looked
+  -- up after the markers are gone, which can name an aliased `let`.
+  setPinnedLets uniqueLets
+  let mut stamped := uniqueLets
+  for x in res.aliased do
+    stamped := Std.TreeSet.erase stamped x
+  stampOwnership res stamped uniqueLets sccs
 
 end Lean.Compiler.LCNF.Uniqueness

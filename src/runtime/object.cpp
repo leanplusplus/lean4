@@ -3103,6 +3103,18 @@ extern "C" LEAN_EXPORT object * lean_dbg_sleep(uint32 ms, obj_arg fn) {
     return lean_apply_1(fn, lean_box(0));
 }
 
+extern "C" LEAN_EXPORT object * lean_ctor_copy_shared(obj_arg o) {
+    lean_assert(lean_is_ctor(o));
+    size_t sz         = lean_object_byte_size(o);
+    unsigned num_objs = lean_ctor_num_objs(o);
+    object * r        = lean_alloc_ctor_memory(static_cast<unsigned>(sz));
+    lean_set_st_header(r, lean_ptr_tag(o), num_objs);
+    memcpy(reinterpret_cast<char*>(r) + sizeof(lean_object), reinterpret_cast<char*>(o) + sizeof(lean_object), sz - sizeof(lean_object));
+    for (unsigned i = 0; i < num_objs; i++) lean_inc(lean_ctor_get(r, i));
+    lean_dec_ref(o);
+    return r;
+}
+
 static lean_external_class * g_secret_buf_class = nullptr;
 
 extern "C" LEAN_EXPORT object * lean_dbg_trace_if_shared(b_obj_arg s, obj_arg a) {
@@ -3112,6 +3124,11 @@ extern "C" LEAN_EXPORT object * lean_dbg_trace_if_shared(b_obj_arg s, obj_arg a)
         if (std::strncmp(cstr, "claim:", 6) == 0 &&
             (lean_is_ctor(a) || (g_secret_buf_class != nullptr && lean_is_external(a) && lean_get_external_class(a) == g_secret_buf_class))) {
             lean_internal_panic((std::string("false uniqueness claim on shared object: ") + cstr).c_str());
+        }
+        // A false claim on an array costs a copy: what follows may write to it without a test.
+        if (std::strncmp(cstr, "claim:", 6) == 0) {
+            if (lean_is_array(a)) return lean_ensure_exclusive_array(a);
+            if (lean_is_sarray(a)) return lean_sarray_ensure_exclusive(a);
         }
     }
     return a;

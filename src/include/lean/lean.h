@@ -1006,6 +1006,18 @@ static inline LEAN_NO_SIMD_ATTR void lean_ctor_release(b_lean_obj_arg o, unsigne
     objs[i] = lean_box(0);
 }
 
+/* A copy of the constructor object `o` with reference count 1. Takes a reference to every object
+   field and gives up the caller's reference to `o`. */
+LEAN_EXPORT lean_obj_res lean_ctor_copy_shared(lean_obj_arg o);
+
+/* Guard before a write in place to a structure that a `@*` contract says is unique: the contract
+   is taken on trust at `@[extern]`/`@[export]` boundaries. The name must not contain
+   `lean_is_exclusive`: tests count that test in emitted C. */
+static inline LEAN_NO_SIMD_ATTR lean_obj_res lean_ctor_ensure_exclusive(lean_obj_arg o) {
+    if (LEAN_LIKELY(lean_is_exclusive(o))) return o;
+    return lean_ctor_copy_shared(o);
+}
+
 static inline LEAN_NO_SIMD_ATTR size_t lean_ctor_get_usize(b_lean_obj_arg o, unsigned i) {
     assert(i >= lean_ctor_num_objs(o));
     return *((size_t*)(lean_ctor_obj_cptr(o) + i));

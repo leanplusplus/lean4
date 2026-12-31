@@ -116,8 +116,12 @@ each tested by running programs (section 9):
    arrive at that by itself: it borrows a parameter that is only read from, also when a part read
    out of it is then consumed. The check says which parameters these are (section 5, "Owned").
 
-The check adds nothing to `Param`, `LetDecl` or `Signature`. Contracts are read from the declared
-types in the environment, which already carry the annotation as metadata, as `@&` does.
+Contracts are read from the signatures recorded beside the declarations (section 1, "Where the
+marks are kept"). What the check concludes is written onto the code it read: `Param.own` and
+`LetDecl.own` are set to `.unique` on the bindings it took to hold the only reference where they
+are bound, to `.uniqueAtUse` on those it found unique only where they are used, and `resultOwn`
+is set on a declaration whose result is `@*`. The passes after it read `.unique` (section 5). The
+second check, which runs after reference counting, reads both.
 
 ### Which code is checked
 
@@ -311,6 +315,9 @@ The check recognises exactly this: a bounds-proved read and a store on the same 
 with the *same index variable*, where `v` is the only other holder of the element token. After
 it, `v` holds a token of its own. Two different index variables are never assumed to differ, and
 the panicking reads (`get!`) never qualify, because out of range they return a shared default.
+Nor does an element a part of which is held elsewhere: the compiler merges an earlier read of
+the same slot with this one, so a `@*` field matched out of the earlier read, and still used
+after the store, is a field of `v`. Every tracked part of `v` must have the holders `v` has.
 
 A plain `xs[i]` that is kept leaves the rows of `xs` with two holders, so they are no longer
 unique. That is the cost of not telling slots apart.
@@ -349,6 +356,56 @@ function without code. Reads that return a part of their argument (`Array.getInt
 - **Not hoisted, on demand.** The check records which `let`-bound values a successful demand
   relied on. `extractClosed` leaves those alone. Array literals that nobody needs unique stay
   constants, so code without annotations is compiled as before.
+- **Two stamps.** A value a demand relied on may have been a second reference where it was
+  bound: an element read out of an array that is still held, which is unique once the array is
+  given up. Such a binding is stamped `uniqueAtUse`, and so is what is derived from it (a `@*`
+  field matched out of it, a join point all of whose arguments are such). `unique` is kept for
+  a binding that was the only reference where it was bound. `expandResetReuse` and the C
+  emitter go by `unique` alone, so nothing is written in place on the strength of a
+  `uniqueAtUse` stamp. The second check reads both as unique, as it did before the two were
+  told apart: it takes the binding as the first check left it, and it needs the stamp on an
+  element and on its `@*` fields to see that a field is still lent when the element is passed on.
+- **The reference count is still tested before a write in place.** By default a write to an
+  array or to a structure tests the reference count, whatever the check concluded. With
+  `set_option compiler.unique.elideExclusive true` (default `false`) the test is dropped in a
+  declaration where a stamp says the value is unique. With the option set, a wrong promise gives
+  a wrong value instead of a copy: a wrong `@[extern]` or `@[export]` signature, or an error of
+  the check. A false `claim%` on an array is copied where the claim is made; on a structure it
+  stops the program. The option is read where the declaration is compiled, so `set_option … in`
+  decides it for one declaration, and `compiler.unique.debug` overrides it. A module compiled
+  with the option also drops the tests in the copies it compiles of imported code: the body of
+  an `@[inline]` function and a specialisation of a `@[specialize]` one are compiled in the
+  module that uses them, under its options, whatever the module that wrote them chose.
+  - *Arrays.* With the option, `lean_array_push` and the other array primitives become their
+    `_unique` variants. Without it they are the ordinary primitives, which test.
+  - *Structures.* `expandResetReuse` expands an update of a stamped structure without the
+    `isShared` branch and its second allocation path, with or without the option (not with
+    `compiler.unique.debug`). The second check, after reference counting, does not accept that
+    branch for a `@*` value, so the test is not written in the code it reads. Instead the
+    expansion starts with a guard, `let exclusiveGuard.n := isShared x` with a result nothing
+    reads, which every later pass takes for a read of the reference count. The C emitter
+    turns it into `x = lean_ctor_ensure_exclusive(x);`: one load, one compare and a branch not
+    taken when the promise holds, and a copy of the cell (`lean_ctor_copy_shared`) when another
+    reference exists. For the interpreter the guard is a call of
+    `Lean.Internal.ensureExclusiveCtor`, whose result the code after it uses in place of `x`.
+    With the option there is no guard and the code is what it was. No guard is put in for a
+    cell the function allocated itself and did not let escape, nor in constant-time code: the
+    test is a branch `lean-bincheck` does not allow there, and the copy would be a second copy
+    of a secret. Constant-time code is a function tagged `@[secret]` and the helpers the
+    compiler makes from one (`f._redArg`, `f._lam_0`, `f._boxed`, a specialisation
+    `g._at_.f.spec_0`), and nothing else: a function the user declares is judged by its own
+    attribute, never by its name, so one declared as `f.helper` under a `@[secret]` `f`, or
+    under `CT` or `SecretBuffer`, gets the test (`Secret.isSecretFnOrHelper`). A `@*` structure
+    that reaches a `@[secret]` function through a wrong `@[extern]` or `@[export]` signature is
+    therefore still written in place.
+    The second check does not count the guard as a test: a guarded write demands a unique
+    target exactly as an unguarded one does, so its verdicts are the same with and without the
+    option. The guard is recognised by the name of its binder, so a pass placed after
+    `expandResetReuse` that renamed binders or removed unread `isShared` lets would remove the
+    test without an error; none of the builtin passes does, and
+    `tests/compile/unique_struct_trust_points.lean` asserts the guard in the C of functions
+    that also go through stack allocation, a self-calling loop and scalar replacement. The
+    LLVM backend (`IR/EmitLLVM.lean`) has not been built or tested with the guard.
 - **Contract markers.** At the first pass, a `@*` parameter is rebound through a marker and a
   `@*` result is returned through one. A marker is a demand, so a contract still binds after its
   function has been inlined into a caller. After the check, markers are removed. A result marker
@@ -401,6 +458,11 @@ build: a claim is the one thing nothing checked, so it is tested when the progra
 false one prints `shared RC claim:<name>`.
 
 This is how the design is tested: no accepted program may trip a marker.
+
+A definition one of the checks rejects is given no code: it is marked `noncomputable`, so `#eval`
+of it, or a definition that calls it, is an error. `set_option compiler.unique.keepRejected true`
+(default `false`) is for the tests and the random programs, which run rejected definitions to
+compare the verdict with what happens.
 
 The debug build is not quite the code that ships. A marker is a call that returns its argument,
 so it makes the parameter it sits on owned, and it stands in the optimiser's way. The first is
@@ -464,8 +526,9 @@ Numbers are in section 11.
   a third percent more compile time (section 11). Annotated code runs at
   the speed of the plain code once markers stop hiding constructors (section 5); before that a
   monadic benchmark was 75% slower. Nothing is gained in speed by annotating: the gain is that
-  an update in place cannot silently become a copy. Removing the run-time uniqueness tests for
-  proved-unique values is not part of this work.
+  an update in place cannot silently become a copy. The run-time uniqueness tests on arrays and
+  structures proved unique are removed only with `compiler.unique.elideExclusive` (section 5);
+  by default a wrong promise costs a copy.
 - **Stack-allocated objects.** The bit of section 4 says which parameters keep nothing, which is
   what passing a stack-held value needs. With it, a count over the library of constructor
   allocations that never leave their function: 1.4%. Counted, not compiled.
@@ -493,7 +556,11 @@ accepted program whose run prints it is a *hole*.
   attributes: as written, with every helper `@[inline]`, and with every function `@[noinline]`.
   The file as written is also compiled at `compiler.small` 0 and 50; a verdict that differs from
   the one at the default is a failure. The whole run is done twice: in the debug build, and as a
-  normal build with hand-written markers (`HUNT_MARKERS=manual`).
+  normal build with hand-written markers (`HUNT_MARKERS=manual`). The generators compile with
+  `compiler.unique.elideExclusive` by default, so that a write the check let through is not
+  caught by a run-time test. `HUNT_ELIDE=0` compiles them with the default options instead,
+  where the code the second check reads contains the exclusivity guards; both legs are to be
+  run. `script/uniqueness/conformance` runs with the default options and takes `HUNT_ELIDE=1`.
 - `tests/elab/unique_example.lean`: one program from a silent copy to a checked contract, as a
   reader would meet the feature.
 - `tests/elab/unique_written.lean`: where marks are and are not, over the test file and over the
@@ -517,7 +584,8 @@ accepted program whose run prints it is a *hole*.
 - Inferred summaries had to be rich (paths into values, per constructor) and needed a depth bound
   and a work budget.
 - Removing the run-time exclusivity checks for values proved unique is worth single-digit
-  percent on loops written to show it.
+  percent on loops written to show it. In this design that removal is opt-in
+  (`compiler.unique.elideExclusive`, section 5): by default the tests stay.
 
 ## 11. Results
 
@@ -685,6 +753,11 @@ harness (`tests/compile_bench/run_bench.sh`):
 |---|---|---|---|
 | `qsort 400` | 15,716,326,876 | 15,726,725,353 | +0.07% |
 | `unionfind 3000000` | 24,788,196,284 | 24,788,197,156 | +0.000004% |
+
+These two rows were measured when the tests on values proved unique were removed by default.
+That is now what `compiler.unique.elideExclusive` gives. By default the array primitives test
+the reference count and an update of a `@*` structure starts with the guard of section 5; the
+table was not measured again in that state.
 
 Before markers stopped hiding constructors (section 5), the annotated `unionfind` took 3.84 s
 against 2.17 s. Every operation of the benchmark's monad is `@[inline]` and carries a marker on
@@ -1006,7 +1079,29 @@ and the build system's way of clearing them was not available.
 - **Function values.** A function with a `@*` parameter can only be called with all its
   arguments. `run (x : M α) s := x s` calls a value it knows nothing about, so its result is not
   unique unless `run` is inlined into a caller that names the action. A unique state threaded
-  through `bind` works only because `bind` is inlined.
+  through `bind` works only because `bind` is inlined. A mark inside the type of a function that
+  is passed or stored (`(f : @* T → U)`, a field of function type, a `let` of function type)
+  is read by nothing and is an error, and so is a mark on the binder of a `fun` or a function
+  type inside it (`fun (x : @* T) => …`). Not an error, because nothing is promised about a
+  function that runs: a mark on a type argument of a `fun` binder (`fun (xs : Array (@* T)) =>
+  …`, which describes the elements); the binder of a `fun` whose body is a type or a proof,
+  which is what `∃ x : @* T, p`, `{x : @* T // p}` and `(x : @* T) × β x` are; a `fun` that
+  restates the binder of the signature it implements, or of the callback of a task primitive
+  (`Task.spawnUnique b fun (c : @* T) => …`); and anything in a proposition, where marks are
+  erased anyway: the statement and the proof of a theorem, a hypothesis, a field or a class law
+  whose type is a proposition, a local `have`, and a proposition inside the type of a parameter
+  or of the result (`instance : Decidable (∀ (xs : @* T), p xs)`). Two things in a proposition
+  are still errors. A `where` or `let rec` helper of a theorem or of a proof is ordinary code
+  unless its own type is a proposition, and a mark in it is judged as in any definition. A
+  `fun` with a marked binder inside a proposition of a signature
+  (`def p (n) : { k // k = (fun (xs : @* T) => xs.size) (mk n) }`) is an error because it can
+  run: `⟨_, rfl⟩` fills the `_` with that term. A marked function type written in a type
+  ascription or in `show … from` is an error too, unless it is a proposition or sits in a proof.
+  Not caught: a marked function type behind an `abbrev`, in a `variable`, in an `axiom`, or
+  given as an explicit type argument (`id (α := @* T → U) f`).
+  Also not caught: a `fun` with a marked binder in a theorem statement can still run, when a
+  definition takes the term from the theorem (`def p : { k // k = k } := ⟨_, th n⟩`). The check
+  treats that binder as shared, so no write in place depends on it.
 - **Code the compiler deletes is not checked.** A call whose result is never used disappears
   before the check, and so does the marker of a `@*` parameter that is only passed along to a
   self-call and never read. `f a a` with both parameters unused but one marked `@*` is accepted.

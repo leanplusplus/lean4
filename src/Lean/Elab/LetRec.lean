@@ -98,7 +98,10 @@ private def elabLetRecDeclValues (view : LetRecView) : TermElabM (Array Expr) :=
       -- Add new info nodes for new fvars. The server will detect all fvars of a binder by the binder's source location.
       for h : i in *...view.binderIds.size do
         addLocalVarInfo view.binderIds[i] xs[i]!
-      withDeclName view.declName do
+      -- A `where`/`let rec` helper of a theorem or proof is ordinary code unless it is itself a
+      -- proof: the leave to carry unread `@*` marks does not reach into it.
+      let inertMarksOk ← pure (← read).inertMarksOk <&&> isProp type
+      withReader ({ · with inertMarksOk }) <| withDeclName view.declName do
         withInfoContext' view.valStx
           (mkInfo := (pure <| .inl <| mkBodyInfo view.valStx ·))
           (mkInfoOnError := (pure <| mkBodyInfo view.valStx none))

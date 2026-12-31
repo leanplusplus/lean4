@@ -5,6 +5,8 @@ and `reset`/`reuse` paths, while preserving runtime `lean_is_exclusive` checks a
 fallbacks on ALL non-`@*` and downgraded paths.
 -/
 
+set_option compiler.unique.elideExclusive true
+
 /-! ## Positive `@*` Hot Paths (must emit `0` `lean_is_exclusive` and use `*_unique` helpers) -/
 
 @[export lean_test_u18_ba_uset]

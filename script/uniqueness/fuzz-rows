@@ -15,6 +15,10 @@ LEAN=os.environ.get('LEAN') or os.path.join(root,'build','release','stage1','bin
 MODE=os.environ.get('HUNT_MODE','asis')
 # HUNT_SMALL: the size up to which the compiler inlines a function nobody asked it to inline.
 SMALL=os.environ.get('HUNT_SMALL','')
+# HUNT_ELIDE: `1` (the default) compiles with `compiler.unique.elideExclusive`, so a write the
+# check let through is not tested when it runs; `0` compiles with the default options, where the
+# code the second check reads has the exclusivity guards in it.
+ELIDE=['-Dcompiler.unique.elideExclusive=true'] if os.environ.get('HUNT_ELIDE','1')!='0' else []
 def apply_mode(src):
     keep=lambda l: l.startswith('@[noinline] def mk ') or re.match(r'@\[noinline\] def g\d+ ', l)
     out=[]
@@ -103,7 +107,7 @@ work=os.environ.get('HUNT_DIR') or tempfile.mkdtemp(prefix='hunt')
 os.makedirs(work, exist_ok=True)
 path=os.path.join(work, f'R{seed}{MODE}{SMALL and "s"+SMALL}.lean')
 open(path,'w').write(src)
-p=subprocess.run([LEAN,'-DElab.inServer=true','-DmaxErrors=100000','-Dcompiler.postponeCompile=false']+([f'-Dcompiler.small={SMALL}'] if SMALL else [])+[path],capture_output=True,text=True)
+p=subprocess.run([LEAN,'-DElab.inServer=true','-DmaxErrors=100000','-Dcompiler.postponeCompile=false','-Dcompiler.unique.keepRejected=true']+ELIDE+([f'-Dcompiler.small={SMALL}'] if SMALL else [])+[path],capture_output=True,text=True)
 out=p.stdout+p.stderr
 ran=len(set(re.findall(r'^== (\d+)',out,re.M)))
 if ran<N:

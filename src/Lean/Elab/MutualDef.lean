@@ -255,6 +255,8 @@ private def elabHeaders (views : Array DefView) (expandedDeclIds : Array ExpandD
         withDeprecationContextFromAttrs view.modifiers.attrs do
         applyAttributesAt declName view.modifiers.attrs .beforeElaboration
         withDeclName declName <| withAutoBoundImplicit <| withLevelNames levelNames <|
+          -- The statement of a theorem keeps none of its marks.
+          withReader ({ · with inertMarksOk := view.kind.isTheorem }) <|
           elabBindersEx view.binders.getArgs fun xs => do
             let refForElabFunType := view.value
             let mut type ← match view.type? with
@@ -538,9 +540,12 @@ private def elabFunValues (headers : Array DefViewElabHeader) (vars : Array Expr
         for h : i in *...header.binderIds.size do
           -- skip auto-bound prefix in `xs`
           addLocalVarInfo header.binderIds[i] xs[header.numParams - header.binderIds.size + i]!
+        let inertMarksOk ← pure header.kind.isTheorem <||> isProp type
         let val ← if (← useProofAsSorry header.kind) then
           mkSorry type false
         else withReader ({ · with tacSnap? := header.tacSnap? }) do
+          -- A proof keeps none of its marks.
+          withReader ({ · with inertMarksOk := inertMarksOk }) do
           -- Store instantiated body in info tree for the benefit of the unused variables linter
           -- and other metaprograms that may want to inspect it without paying for the instantiation
           -- again
@@ -617,10 +622,17 @@ private def isTheorem (views : Array DefView) : Bool :=
   views.any (·.kind.isTheorem)
 
 private def instantiateMVarsAtHeader (header : DefViewElabHeader) : TermElabM DefViewElabHeader := do
+  -- Before the holes are filled in: only a mark somebody wrote is looked at. The statement of a
+  -- theorem keeps none of its marks.
+  unless header.kind.isTheorem || isUniqueCallbackPrim header.declName do
+    if let some binder ← Meta.inertUniqueMark? header.type then
+      throwErrorAt header.declId (inertUniqueMarkMsg binder)
   let type ← instantiateMVarsProfiling header.type
   pure { header with type := header.type.eraseUniqueMarksAtHoles type }
 
 private def instantiateMVarsAtLetRecToLift (toLift : LetRecToLift) : TermElabM LetRecToLift := do
+  if let some binder ← Meta.inertUniqueMark? toLift.type then
+    throwErrorAt toLift.ref (inertUniqueMarkMsg binder)
   let type ← instantiateMVarsProfiling toLift.type
   let type := toLift.type.eraseUniqueMarksAtHoles type
   let val ← instantiateMVarsProfiling toLift.val
@@ -1303,7 +1315,9 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
       else
         pure type
 
-      async.commitSignature { name := header.declName, levelParams, type }
+      -- `addDecl` erases `@*`, `@*?` and `@pub` marks from the statement of a theorem
+      -- (`Declaration.takeCompilerMarks`); the signature committed here has to be that type.
+      async.commitSignature { name := header.declName, levelParams, type := type.eraseUniqueMarks }
 
     -- attributes should be applied on the main thread; see below
     -- save before clearing so the deprecation-silencing wrap below can still see `@[deprecated]`

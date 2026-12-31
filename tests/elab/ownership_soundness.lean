@@ -166,7 +166,7 @@ open Lean Elab Command in
   else
     { p with snd := correspAlloc x }
 
-@[noinline] def correspIndirectApply (f : @* CorrespBox → UInt64) (b : @* CorrespBox) : UInt64 :=
+@[noinline] def correspIndirectApply (f : CorrespBox → UInt64) (b : @* CorrespBox) : UInt64 :=
   f b
 
 @[noinline] def correspSinkPair (p : CorrespPair) : UInt64 :=

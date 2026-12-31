@@ -67,6 +67,13 @@ inductive Ownership where
   | borrowed
   | unique
   | stackLocal
+  /--
+  The uniqueness check relied on this binding being unique where it is used, but something else
+  held its value where it was bound (an element read out of an array that is still held). The
+  check after reference counting reads it as unique (`isUniqueAtUse`). It is not `isUnique`:
+  nothing may write in place, or drop an exclusivity test, on the strength of it.
+  -/
+  | uniqueAtUse
   deriving Inhabited, BEq, DecidableEq, Repr, Hashable
 
 structure Param (pu : Purity) where
@@ -83,6 +90,11 @@ def Param.borrow (p : Param pu) : Bool :=
 @[inline]
 def Param.isUnique (p : Param pu) : Bool :=
   p.own == .unique
+
+/-- Unique where it is bound, or only where the uniqueness check found it used (`Ownership.uniqueAtUse`). -/
+@[inline]
+def Param.isUniqueAtUse (p : Param pu) : Bool :=
+  p.own == .unique || p.own == .uniqueAtUse
 
 def Param.toExpr (p : Param pu) : Expr :=
   .fvar p.fvarId
@@ -390,6 +402,11 @@ structure LetDecl (pu : Purity) where
 @[inline]
 def LetDecl.isUnique (d : LetDecl pu) : Bool :=
   d.own == .unique || d.own == .stackLocal
+
+/-- Unique where it is bound, or only where the uniqueness check found it used (`Ownership.uniqueAtUse`). -/
+@[inline]
+def LetDecl.isUniqueAtUse (d : LetDecl pu) : Bool :=
+  d.isUnique || d.own == .uniqueAtUse
 
 @[inline]
 def LetDecl.isStackLocal (d : LetDecl pu) : Bool :=

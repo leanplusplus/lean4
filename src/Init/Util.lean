@@ -27,6 +27,15 @@ set_option linter.unusedVariables.funArgs false in
 def dbgTraceIfShared {α : Type u} (s : @& String) (a : α) : α := a
 
 /--
+What interpreted code calls before it writes in place to a structure that a `@*` contract says is
+unique: `a` itself if this is the only reference to it, a copy if another one exists. The
+compiler puts the call in (`lean_ctor_ensure_exclusive` in generated C); it is not for use in
+programs, and `a` must be a constructor object.
+-/
+@[never_extract, extern "lean_ctor_ensure_exclusive"]
+def Lean.Internal.ensureExclusiveCtor {α : Type u} (a : α) : α := a
+
+/--
 Compiler marker elaborated from `declassify% "reason" a`. Definitionally equal to `a`, while
 stripped in LCNF after inserting a constant-time value barrier.
 -/

@@ -159,6 +159,9 @@ partial def elabDoLetOrReassign (config : Term.LetConfig) (letOrReassign : LetOr
         mkLambdaFVars fvars val (usedLetOnly := false)
       let ty ← mkForallFVars fvars ty
       pure (ty, val)
+    if type.hasMarkedArrow && !(← readThe Term.Context).inertMarksOk then
+      unless (← isProp type) do
+        throwErrorAt id (inertUniqueMarkMsg id.getId)
     let kind := .ofBinderName id.getId
     trace[Elab.let.decl] "{id.getId} : {type} := {val}"
     withLetDecl id.getId (kind := kind) type val (nondep := nondep) fun x => do

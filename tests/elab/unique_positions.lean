@@ -49,10 +49,13 @@ Note: `put` is named 2 times in this declaration, and the compiled code does not
 def heldTwice (b : ByteArray) (c : @* ByteArray) : Nat :=
   (put c 1).size + (put b 2).size + b.size
 
-/-! In a `where` function, within that function. -/
+/-! In a `where` function, within that function. The function is given no code, and neither is its caller. -/
 /--
 @ +5:5...8
 error: `put` needs `b` unique (`@*`), but in `outer.go` the value passed may have another reference
+---
+@ +1:4...9
+error: failed to compile definition, consider marking it as 'noncomputable' because it depends on 'outer.go', which is 'noncomputable'
 -/
 #guard_msgs (positions := true) in
 def outer (b : ByteArray) : Nat :=

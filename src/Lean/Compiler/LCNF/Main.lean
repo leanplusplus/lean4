@@ -6,6 +6,7 @@ Authors: Leonardo de Moura
 module
 prelude
 import Lean.Compiler.Options
+import Lean.Compiler.NoncomputableAttr
 import Lean.Compiler.IR
 import Lean.Compiler.LCNF.Passes
 import Lean.Compiler.LCNF.Secret.Check
@@ -125,6 +126,11 @@ def resumeCompilation (declName : Name) (baseOpts : Options) : CoreM Unit := do
 
 namespace PassManager
 
+/-- The number of errors logged so far for the current command. -/
+private def loggedErrors : CoreM Nat :=
+  return (← Core.getMessageLog).unreported.foldl
+    (fun n msg => if msg.severity matches .error then n + 1 else n) 0
+
 partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit := withAtLeastMaxRecDepth 8192 do
   /-
   Note: we need to increase the recursion depth because we currently do to save phase1
@@ -188,16 +194,29 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
   -- Compile any postponed dependencies first.
   -- In leanir, we visit declarations in the original order, but this can still be necessary for
   -- compiling non-meta defs on demand at `#eval` etc.
+  let keepRejected := Uniqueness.compiler.unique.keepRejected.get (← getOptions)
+  let errorsBeforeDeps ← loggedErrors
   for decl in decls do
     decl.value.forCodeM fun code => code.forM fun c => do
       let .let { value := .const c .., .. } .. := c | return
       -- Need to do some lookups to get the actual name passed to `compileDecls`
       let c := Compiler.getImplementedBy? (← getEnv) c |>.getD c
       resumeCompilation c baseOpts
+  -- A dependency that was rejected just now has no code to call.
+  if (← loggedErrors) > errorsBeforeDeps && !keepRejected then
+    logError m!"failed to compile definition: it depends on a definition that was rejected"
+    for declName in declNames do
+      modifyEnv (addNoncomputable · declName)
+    return
 
   -- Compiling the dependencies above replaced it.
   Uniqueness.setBatch declNames
   Uniqueness.resetFailedDecls
+  Uniqueness.setPinnedLets {}
+  -- The checks log their errors and go on, so that all of them are reported. A batch with an
+  -- error is given no code: see the end of this function.
+  let saved ← Core.saveState
+  let errorsBefore ← loggedErrors
   if (← isTracingEnabledFor `Compiler.unique.ngen) then
     addTrace `Compiler.unique.ngen m!"batch {(← getNGen).idx} {declNames}"
   let decls := markRecDecls decls
@@ -244,6 +263,15 @@ partial def run (declNames : Array Name) (baseOpts : Options) : CompilerM Unit :
       profileitM Exception "compilation (IR)" (← getOptions) do
         let irDecls ← IR.toIR decls
         discard <| IR.compile irDecls
+  -- A batch one of the checks rejected is treated as one that failed to compile (see
+  -- `Lean.compileDecls`): nothing it added stays, and it is marked `noncomputable`, so that
+  -- `#eval` of it, or a later definition that calls it, is an error. The messages are kept.
+  if (← loggedErrors) > errorsBefore && !keepRejected then
+    let messages ← Core.getMessageLog
+    saved.restore
+    Core.setMessageLog messages
+    for declName in declNames do
+      modifyEnv (addNoncomputable · declName)
 where
   runPassManagerPart (inPhase outPhase : Purity) (profilerName : String)
       (passes : Array Pass) (decls : Array (Decl inPhase)) (isCheckEnabled : Bool) :

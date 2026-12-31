@@ -107,7 +107,7 @@ private def secretCorrespLayouts : Verification.LayoutEnv :=
 private def mapOwn : LCNF.Ownership → Verification.ParamOwn
   | .shared => .shared
   | .borrowed => .borrowed
-  | .unique | .stackLocal => .unique
+  | .unique | .uniqueAtUse | .stackLocal => .unique
 
 private def monoExprToTypeTag (e : Expr) : Verification.TypeTag :=
   match e.consumeMData.getAppFn.consumeMData with

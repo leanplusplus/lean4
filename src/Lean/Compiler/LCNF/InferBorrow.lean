@@ -104,12 +104,12 @@ where
 
   initParams (ps : Array (Param .impure)) : Array (Param .impure) :=
     ps.map fun p =>
-      if p.isUnique then p
+      if p.isUniqueAtUse then p
       else { p with own := if p.type.isPossibleRef then .borrowed else .shared }
 
   initParamsIfNotExported (exported : Bool) (ps : Array (Param .impure)) : Array (Param .impure) :=
     if exported then
-      ps.map fun p => if p.isUnique then p else { p with own := .shared }
+      ps.map fun p => if p.isUniqueAtUse then p else { p with own := .shared }
     else
       initParams ps
 

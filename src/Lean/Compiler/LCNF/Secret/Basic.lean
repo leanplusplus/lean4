@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.EnvExtension
+import Init.Data.String.TakeDrop
 
 /-!
 # `@[secret]` declaration tables
@@ -52,5 +53,38 @@ def getSecretScrubBytes? (env : Environment) (declName : Name) : Option Nat :=
 
 def getSecretHelperParamPub? (env : Environment) (declName : Name) : Option (Array Bool) :=
   secretHelperParamPubExt.find? env declName
+
+/--
+Whether `declName` is compiled as constant-time code: a `@[secret]` function, or a helper the
+compiler made from one (`f._redArg`, `f._lam_0`, `f._boxed`, a specialization `g._at_.f.spec_0`).
+
+The name alone decides nothing. A declaration the user wrote (one the environment has a constant
+for) counts only if it is tagged `@[secret]` itself, whatever it is called; so does every helper the
+secrecy check tagged. Any other name must be compiler-made, and must lead back to a tagged function
+through compiler-made components only: stripping `_`-prefixed components and `spec_n` from the end,
+or taking the caller that follows an `_at_`.
+-/
+def isSecretFnOrHelper (env : Environment) (declName : Name) : Bool :=
+  isSecretFn env declName ||
+    (!env.contains declName && (go declName || callers declName.components))
+where
+  /-- `n` is tagged, or is compiler-made and its last component is: strip it and look again. -/
+  go : Name → Bool
+    | .anonymous => false
+    | n@(.str p s) =>
+      isSecretFn env n ||
+        (!env.contains n && (s.startsWith "_" || s.startsWith "spec_") && go p)
+    | n@(.num ..) => isSecretFn env n
+  mkName (cs : List Name) : Name :=
+    cs.foldl (init := .anonymous) fun acc c =>
+      match c with
+      | .str .anonymous s => .str acc s
+      | .num .anonymous k => .num acc k
+      | _ => acc ++ c
+  /-- The callers a specialization was made in: what follows each `_at_`. -/
+  callers : List Name → Bool
+    | [] => false
+    | `_at_ :: rest => go (mkName rest) || callers rest
+    | _ :: rest => callers rest
 
 end Lean.Compiler.LCNF.Secret

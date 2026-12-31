@@ -1806,6 +1806,11 @@ def emitLetDecl (decl : LetDecl .impure) : EmitM Unit := do
   let ctx ← read
   if ctx.sroaKnownUnshared.contains decl.fvarId || ctx.sroaElidedBoxes.contains decl.fvarId then
     return ()
+  if let some x := Uniqueness.exclusiveGuardTarget? decl then
+    -- A stack-held, scalar-replaced or unboxed value is no heap cell that another reference can hold.
+    unless ctx.stackLocals.contains x || ctx.sroaVarLookup.contains x || ctx.unboxVirtVars.contains x do
+      emit x; emit " = "; emitCApp1 "lean_ctor_ensure_exclusive" x; emitLn ";"
+    return ()
   if ctx.unboxKnownShared.contains decl.fvarId then
     return ()
   if ctx.unboxCalleePlan?.any (·.elidedLets.contains decl.fvarId) then
@@ -3025,7 +3030,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
     let opts ← getOptions
     let canElideUniqueChecks :=
       !isBoxedName decl.name &&
-      !Uniqueness.compiler.unique.debug.get opts &&
+      Uniqueness.mayElideExclusive env decl.name &&
       !Uniqueness.isFailedDecl env decl.name
     let (uniqueMutSites, uniqueResetTokens) ←
       if canElideUniqueChecks then collectUniqueElisionSites decl code else pure ({}, {})

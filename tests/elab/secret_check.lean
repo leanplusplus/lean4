@@ -417,6 +417,10 @@ error: `@[secret]` function `launder` returns a secret value as its `@pub` resul
 def launder (x : UInt64) : @pub UInt64 :=
   x
 
+/--
+error: failed to compile definition, consider marking it as 'noncomputable' because it depends on 'launder', which is 'noncomputable'
+-/
+#guard_msgs in
 @[secret]
 def leakViaLaunder (k : UInt64) : UInt64 :=
   if launder k == 0 then 1 else 2

@@ -101,9 +101,14 @@ inductive FrameKind where
   | lambda
   deriving Inhabited
 
-/-- The declaration as its author named it: `p` for the `p._redArg` the compiler made of it. -/
-private def writtenName : Name → Name
-  | .str p "_redArg" => p
+/--
+The declaration as its author named it: `p` for the `p._redArg` and the `p._scalar` the compiler
+made of it.
+-/
+private def writtenName (env : Environment) : Name → Name
+  | .str p "_redArg" => writtenName env p
+  -- A `_scalar` that is in the environment is a name its author wrote, not one a pass made.
+  | n@(.str p "_scalar") => if env.contains n then n else writtenName env p
   | n => n
 
 /-- Whether `f` is a unique-transfer task-spawning primitive (`Task.spawnUnique` / `UniqueTask.spawn` / `BaseIO.asTaskUnique`). -/
@@ -261,6 +266,8 @@ structure St where
   relied : FVarIdSet := {}
   /-- Local `let` bindings known unconditionally unique (non-escaped, non-conditional). -/
   uniqueLets : FVarIdSet := {}
+  /-- `let`s whose value had another holder where they were bound. Stamped `uniqueAtUse` at most. -/
+  aliased : FVarIdSet := {}
   /-- Batch-local helper parameters proven unconditionally unique across all calls and back-edges. -/
   helperParamUnique : NameMap (Array Bool) := {}
   /-- Batch-local helpers whose exits all return an unconditionally unique value. -/
@@ -378,6 +385,21 @@ private partial def sitesOf (s : PState) (sh : Shape) (ts : TShape) (acc : List 
 /-- The check concluded something from these tokens being unique: their values must stay fresh. -/
 private def rely (sh : Shape) (ts : TShape) : M Unit :=
   modify fun s => { s with relied := (sitesOf s.cur sh ts []).foldl (·.insert ·) s.relied }
+
+/--
+`x` has just been bound. If something else holds its value here, a `unique` stamp on the binding
+is wrong even where a later demand finds the value unique, the other holder having died by then:
+that stamp is read as a fact about the binding, and `expandResetReuse` and `emitC` drop the
+exclusivity test on the strength of it. Such a binding is stamped `uniqueAtUse` instead.
+-/
+private def recordIfAliased (x : FVarId) (live : FVarIdSet) : M Unit := do
+  unless (← read).foreign do
+    let s := (← get).cur
+    let sh := s.shape x
+    if sh matches .node .. then
+      let hs ← holders (eraseVar live x) #[.fvar x]
+      unless meets s hs sh (.node .hard #[]) do
+        modify fun st => { st with aliased := st.aliased.insert x }
 
 /--
 A value of declared type `ts` about which nothing else is known. `bound` gives the shapes of type
@@ -608,9 +630,21 @@ private partial def bindTVars (ts : TShape) (sh : Shape) (acc : Array (Nat × Sh
   | .plain => acc
 
 /--
+Every token of `sh`, a part of the element `v` read from `xs`, has no holder in `hs` but `xs`
+and the `nv` references to `v`.
+-/
+private partial def partsHeldAsElement (s : PState) (hs : Array Shape) (shx shv : Shape) (nv : Nat) :
+    Shape → Bool
+  | .node t kids =>
+    let r := s.find t
+    countIn s hs r == s.count r shx + nv * s.count r shv &&
+      kids.all (partsHeldAsElement s hs shx shv nv)
+  | _ => true
+
+/--
 Taking an element out: `v := xs[i]` followed by a store to `xs[i]`. Once the slot is overwritten
 `v` is the only reference to what was there, provided `xs` is unique and nothing else got hold of
-an element in between.
+an element, or of a part of this one, in between.
 -/
 private def takeElement (xs i : FVarId) (args : Array (Arg .pure)) (live : FVarIdSet) : M Unit := do
   let s := (← get).cur
@@ -627,6 +661,9 @@ private def takeElement (xs i : FVarId) (args : Array (Arg .pure)) (live : FVarI
   if s.find tv != re || s.toks[re]!.escaped then return
   let expected := 1 + (if hasVar live v then 1 else 0) + (args.filter (· == .fvar v)).size
   if countIn s hs re != expected then return
+  -- A part of the element that was read out of `v` before the store (a `cases` on `v`, a
+  -- projection) is one more holder of that part, and the new tokens of `v` would forget it.
+  unless partsHeldAsElement s hs (s.shape xs) (s.shape v) (expected - 1) (s.shape v) do return
   let sh ← modifyGetCur (·.refresh (s.shape v))
   modifyCur fun s => { s with shapes := s.shapes.insert v sh }
 
@@ -894,7 +931,7 @@ partial def lambdaFrame (name? : Option Name) (params : Array (Param .pure)) (bo
       lamStack := match name? with | some n => n :: c.lamStack | none => c.lamStack }) do
     run body
   modify fun s => { saved with
-    errors := s.errors, relied := s.relied, uniqueLets := s.uniqueLets,
+    errors := s.errors, relied := s.relied, uniqueLets := s.uniqueLets, aliased := s.aliased,
     helperParamUnique := s.helperParamUnique, helperResultUnique := s.helperResultUnique,
     calledHelpers := s.calledHelpers, strs := s.strs, acodes := s.acodes, jpParams := s.jpParams }
 
@@ -939,7 +976,7 @@ partial def lambdaFrameWithUniqueArg (name? : Option Name) (params : Array (Para
     run body
   let exits := (← get).exits
   modify fun s => { saved with
-    errors := s.errors, relied := s.relied, uniqueLets := s.uniqueLets,
+    errors := s.errors, relied := s.relied, uniqueLets := s.uniqueLets, aliased := s.aliased,
     helperParamUnique := s.helperParamUnique, helperResultUnique := s.helperResultUnique,
     calledHelpers := s.calledHelpers, strs := s.strs, acodes := s.acodes, jpParams := s.jpParams }
   if !collectReturn || exits.isEmpty then
@@ -1082,6 +1119,7 @@ partial def run (code : ACode) : M Unit := do
         pure (match sh with | .node .. => Shape.shared | sh => sh)
       else pure sh
     bind decl.fvarId sh
+    recordIfAliased decl.fvarId live
     run k
   | .fn decl captured body k =>
     modifyCur fun s => captured.foldl (init := s) fun s x => s.escape (s.shape x)
@@ -1170,7 +1208,7 @@ partial def isFailedDecl (env : Environment) (declName : Name) : Bool :=
   else if (extractAtSpecCaller? declName).any s.contains then true
   else match declName with
     | .str p seg =>
-      if seg == "_redArg" || seg == "_boxed" || seg == "_impl" ||
+      if seg == "_redArg" || (seg == "_scalar" && !env.contains declName) || seg == "_boxed" || seg == "_impl" ||
          seg.startsWith "_lam_" || seg.startsWith "_jp_" || seg.startsWith "_closed_" then
         isFailedDecl env p
       else false
@@ -1180,6 +1218,8 @@ partial def isFailedDecl (env : Environment) (declName : Name) : Bool :=
 /-- Ownership facts gathered by `checkBatch` for stamping onto the batch's LCNF declarations. -/
 structure BatchOwnership where
   uniqueLets : FVarIdSet := {}
+  /-- `let`s of `uniqueLets` that were not the only reference to their value where they were bound. -/
+  aliased : FVarIdSet := {}
   helperParamUnique : NameMap (Array Bool) := {}
   helperResultUnique : NameSet := {}
   failedDecls : NameSet := {}
@@ -1223,13 +1263,18 @@ private def hasOwnContract (decl : Decl .pure) : CoreM Bool := do
   let .code code := decl.value | return false
   return !(← callsExpanded decl.name code)
 
-private def isRoot (batch : Array (Decl .pure)) (decl : Decl .pure) : CoreM Bool := do
+private partial def isRoot (batch : Array (Decl .pure)) (decl : Decl .pure) : CoreM Bool := do
   let env ← getEnv
   -- Checked where it is inlined or specialised, and where a call of it survives. An exported one
   -- is also called by code that was never checked, so its own copy is judged like any function.
   if env.contains decl.name then
     return isExport env decl.name || !(← decl.isTemplateLike) || (← hasOwnContract decl)
   if let .str p "_redArg" := decl.name then return env.contains p && !(← isTemplate batch decl)
+  -- `ScalarizeLoops` moves the body of `p` to `p._scalar` and leaves an `@[inline]` wrapper under
+  -- the name `p`. The body is judged where `p` was: as a root unless `p` itself was a template
+  -- before the pass put `@[inline]` on it.
+  if let .str p "_scalar" := decl.name then
+    return ← isRoot batch { decl with name := p, inlineAttr? := Lean.Compiler.getInlineAttribute? env p }
   return false
 
 private def checkDecl (decl : Decl .pure) : M Unit := do
@@ -1244,8 +1289,9 @@ private def checkDecl (decl : Decl .pure) : M Unit := do
     modifyCur fun s => { s with shapes := s.shapes.insert decl.params[i].fvarId sh }
   let result := if aligned then contract?.map (·.result) else none
   let (body, _) := annotate {} code
+  let root := writtenName (← getEnv) decl.name
   withReader (fun c => { c with
-      root := writtenName decl.name, kind := .top result,
+      root, kind := .top result,
       uniqueTaskFns := collectUniqueTaskCallbacks c.batch body }) do
     run body
 
@@ -1367,7 +1413,7 @@ Where the source of `root` names `callee`: the first place, and how many there a
 code keeps no positions, so this is read from what the elaborator recorded.
 -/
 private def callSite? (root callee : Name) : CoreM (Option (Syntax.Range × Nat)) := do
-  let root := writtenName root
+  let root := writtenName (← getEnv) root
   if root == callee then return none
   let some sites := (uniqueCallSiteExt.getState (← getEnv)).find? callee | return none
   let mut inside : Array Syntax.Range := #[]
@@ -1411,15 +1457,16 @@ def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM BatchOwnership :=
           changed := true
   let mut errors := #[]
   let mut uniqueLets : FVarIdSet := {}
+  let mut aliased : FVarIdSet := {}
   let mut helperParamUnique : NameMap (Array Bool) := {}
   let mut helperResultUniqueMap : NameMap Bool := {}
   let mut failedDecls : NameSet := {}
   let env ← getEnv
   let hasCheckedRedArg (name : Name) : CoreM Bool := do
-    let redName := Name.str name "_redArg"
-    match batch.find? (·.name == redName) with
-    | some redDecl => isRoot batch redDecl
-    | none => return false
+    for seg in ["_redArg", "_scalar"] do
+      if let some made := batch.find? (·.name == Name.str name seg) then
+        if (← isRoot batch made) then return true
+    return false
   for decl in batch do
     if !(← isRoot batch decl) then
       -- Unchecked template definitions (`@[inline]` / `@[specialize]`) are judged at their call
@@ -1428,14 +1475,15 @@ def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM BatchOwnership :=
       if env.contains decl.name && !Secret.isSecretFn env decl.name && !(← hasCheckedRedArg decl.name) then
         failedDecls := failedDecls.insert decl.name
       continue
-    let ctx : Ctx := { root := writtenName decl.name, batch, kind := .top none }
+    let ctx : Ctx := { root := writtenName (← getEnv) decl.name, batch, kind := .top none }
     let ((), s) ← (checkDecl decl).run ctx |>.run {}
     for e in s.errors do
       unless errors.any (·.2.msg == e.msg) do errors := errors.push (decl.name, e)
     uniqueLets := uniqueLets.union s.relied
+    aliased := aliased.union s.aliased
     if !s.errors.isEmpty then
       failedDecls := failedDecls.insert decl.name
-      let wName := writtenName decl.name
+      let wName := writtenName (← getEnv) decl.name
       if wName != decl.name then
         failedDecls := failedDecls.insert wName
       for h in s.calledHelpers do
@@ -1460,7 +1508,7 @@ def checkBatch (sccs : Array (Array (Decl .pure))) : CompilerM BatchOwnership :=
   for (h, isUniq) in helperResultUniqueMap do
     if isUniq && !failedDecls.contains h then
       helperResultUnique := helperResultUnique.insert h
-  return { uniqueLets, helperParamUnique, helperResultUnique, failedDecls }
+  return { uniqueLets, aliased, helperParamUnique, helperResultUnique, failedDecls }
 
 builtin_initialize
   registerTraceClass `Compiler.unique (inherited := true)

@@ -15,6 +15,7 @@ import Lean.Compiler.LCNF.PhaseExt
 import Lean.Compiler.LCNF.ToImpureType
 import Lean.Compiler.LCNF.Uniqueness.Check
 import Lean.Compiler.LCNF.Uniqueness.Contract
+import Lean.Compiler.LCNF.Uniqueness.Instrument
 
 /-!
 # Post-RC CFG/NLL Ownership Verifier Adapter (`E0001`–`E0008`)
@@ -264,9 +265,9 @@ where
 partial def codeHasUniqueOrReset (code : Code .impure) : Bool :=
   match code with
   | .let decl k =>
-    decl.isUnique || (decl.value matches .reset .. | .reuse ..) || codeHasUniqueOrReset k
+    decl.isUniqueAtUse || (decl.value matches .reset .. | .reuse ..) || codeHasUniqueOrReset k
   | .jp decl k =>
-    decl.params.any (·.isUnique) || codeHasUniqueOrReset decl.value || codeHasUniqueOrReset k
+    decl.params.any (·.isUniqueAtUse) || codeHasUniqueOrReset decl.value || codeHasUniqueOrReset k
   | .cases cs => cs.alts.any fun alt => codeHasUniqueOrReset alt.getCode
   | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
   | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => codeHasUniqueOrReset k
@@ -275,9 +276,9 @@ partial def codeHasUniqueOrReset (code : Code .impure) : Bool :=
 partial def codeHasUnique (code : Code .impure) : Bool :=
   match code with
   | .let decl k =>
-    decl.isUnique || codeHasUnique k
+    decl.isUniqueAtUse || codeHasUnique k
   | .jp decl k =>
-    decl.params.any (·.isUnique) || codeHasUnique decl.value || codeHasUnique k
+    decl.params.any (·.isUniqueAtUse) || codeHasUnique decl.value || codeHasUnique k
   | .cases cs => cs.alts.any fun alt => codeHasUnique alt.getCode
   | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k
   | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => codeHasUnique k
@@ -379,7 +380,7 @@ private def dbgTraceTagKind (closedStrs : Std.HashMap Name String) (arg : LCNF.A
 
 private def calleeParamRequiresUnique (f : Name) (ps : Array (LCNF.Param .impure)) (i : Nat) :
     CompilerM Bool := do
-  if (ps[i]?.map (·.isUnique)).getD false then
+  if (ps[i]?.map (·.isUniqueAtUse)).getD false then
     return true
   if let some c ← Uniqueness.getContract? f then
     if c.params.size == ps.size then
@@ -427,11 +428,17 @@ private partial def computeJpErasedParamIdx (body : Code .impure) :
         objParams := objParams.insert p.fvarId
   return (erasedMap, objParams)
 
-/-- Collect `FVarId`s guarded by `LetValue.isShared y` anywhere in `c`. -/
+/--
+Collect `FVarId`s guarded by `LetValue.isShared y` anywhere in `c`. The exclusivity guard of a
+`@*` structure write (`Uniqueness.exclusiveGuardTarget?`) does not count: it is a safety net under
+a write that still relies on the `@*` promise, so the check demands the same with and without it.
+-/
 private partial def collectIsSharedTargets (c : Code .impure) (acc : FVarIdSet := {}) : FVarIdSet :=
   match c with
   | .let ld k =>
-    let acc := match ld.value with | .isShared y => acc.insert y | _ => acc
+    let acc := match ld.value with
+      | .isShared y => if (Uniqueness.exclusiveGuardTarget? ld).isSome then acc else acc.insert y
+      | _ => acc
     collectIsSharedTargets k acc
   | .jp jd k => collectIsSharedTargets k (collectIsSharedTargets jd.value acc)
   | .cases cs => cs.alts.foldl (init := acc) fun a alt => collectIsSharedTargets alt.getCode a
@@ -446,12 +453,12 @@ private partial def collectUniqueUsedVars (d : Decl .impure) (code : Code .impur
   let shTargets := (collectIsSharedTargets code).union resetJpObjParams
   let mut initSet : FVarIdSet := nonDownVars.union claimTracked
   for p in d.params do
-    if p.isUnique then initSet := initSet.insert p.fvarId
+    if p.isUniqueAtUse then initSet := initSet.insert p.fvarId
   let jpMapRef ← IO.mkRef ({} : Std.HashMap FVarId (Array (LCNF.Param .impure)))
   let rec seed (c : Code .impure) (acc : FVarIdSet) : CompilerM FVarIdSet := do
     match c with
     | .let ld k =>
-      let mut acc := if ld.isUnique then acc.insert ld.fvarId else acc
+      let mut acc := if ld.isUniqueAtUse then acc.insert ld.fvarId else acc
       match ld.value with
       | .fap f args =>
         if !args.isEmpty && f != ``dbgTraceIfShared && !isArrayBorrowFn f then
@@ -470,7 +477,7 @@ private partial def collectUniqueUsedVars (d : Decl .impure) (code : Code .impur
       liftM (m := IO) <| jpMapRef.set (m.insert jd.fvarId jd.params)
       let mut acc := acc
       for p in jd.params do
-        if p.isUnique then acc := acc.insert p.fvarId
+        if p.isUniqueAtUse then acc := acc.insert p.fvarId
       acc ← seed jd.value acc
       seed k acc
     | .cases cs =>
@@ -545,7 +552,7 @@ private def prettyVarName (n : Name) : Name :=
 private def mapOwn : LCNF.Ownership → Verification.ParamOwn
   | .shared => .shared
   | .borrowed => .borrowed
-  | .unique | .stackLocal => .unique
+  | .unique | .uniqueAtUse | .stackLocal => .unique
 
 /-! ## Raw Impure-LCNF → `OwnershipCore` Translation Bridge -/
 
@@ -1129,7 +1136,7 @@ partial def translateToCore (d : Decl .impure)
   let uniqUsed ← collectUniqueUsedVars d body nonDownVars claimTracked resetJpObjParams
 
   let isSpecHelper :=
-    isAtSpecHelperName d.name && !d.params.any (·.isUnique) && nonDownVars.isEmpty &&
+    isAtSpecHelperName d.name && !d.params.any (·.isUniqueAtUse) && nonDownVars.isEmpty &&
     (d.resultOwn == .unique || codeHasUniqueOrReset body)
 
   let action : BridgeM (List (Nat × Option Nat × Verification.ParamOwn) × Option Nat × PreCode × Array PreCallee × Nat) := do
@@ -1148,9 +1155,9 @@ partial def translateToCore (d : Decl .impure)
       let pOwn : Verification.ParamOwn :=
         if !isObj then .shared
         else if p.borrow then .borrowed
-        else if p.isUnique || isND || seedClaim || specUniq then .unique
+        else if p.isUniqueAtUse || isND || seedClaim || specUniq then .unique
         else .shared
-      if isObj && (p.isUnique || isND || p.borrow || seedClaim || specUniq) then
+      if isObj && (p.isUniqueAtUse || isND || p.borrow || seedClaim || specUniq) then
         trackedCount := trackedCount + 1
       if pOwn == .unique then
         uniqueHintFVars := uniqueHintFVars.insert p.fvarId
@@ -1487,7 +1494,7 @@ partial def translateToCore (d : Decl .impure)
             return .letDecl x .shared none (.copy yid) (← go ctx' k)
         | .box _ y =>
           let yid := ctx.varMap.getD y 0
-          let own : Verification.ParamOwn := if ld.isUnique || seedClaim then .unique else .shared
+          let own : Verification.ParamOwn := if ld.isUniqueAtUse || seedClaim then .unique else .shared
           let x ← mintVar ld.binderName true isND
           let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
           if (← get).objVars.contains yid then
@@ -1509,7 +1516,7 @@ partial def translateToCore (d : Decl .impure)
         | .oproj slot y =>
           let yid := ctx.varMap.getD y 0
           if ld.type.isPossibleRef && (← get).objVars.contains yid then
-            let explicitUniq := ld.isUnique || isND
+            let explicitUniq := ld.isUniqueAtUse || isND
             let wantUniq := explicitUniq || seedClaim ||
               (ctx.uniqueHintFVars.contains y && !ctx.borrowedFVars.contains y && ctx.uniqUsed.contains ld.fvarId)
             let sNode ← ensureSlotVar yid slot wantUniq
@@ -1661,7 +1668,7 @@ partial def translateToCore (d : Decl .impure)
             if ld.type.isPossibleRef then
               let x ← mintVar ld.binderName true
               markStructVar x
-              let own : Verification.ParamOwn := if ld.isUnique || isND || seedClaim then .unique else .shared
+              let own : Verification.ParamOwn := if ld.isUniqueAtUse || isND || seedClaim then .unique else .shared
               let uHints := if own == .unique then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
               let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x, uniqueHintFVars := uHints }
               return .letDecl x own (some x) (.ctor x info.cidx []) (← go ctx' k)
@@ -1684,7 +1691,7 @@ partial def translateToCore (d : Decl .impure)
             preBinds := preBinds ∘ w
             cargs := cargs ++ [ca]
             argUniqs := argUniqs ++ [isU]
-          let own : Verification.ParamOwn := if ld.isUnique || isND || seedClaim then .unique else .shared
+          let own : Verification.ParamOwn := if ld.isUniqueAtUse || isND || seedClaim then .unique else .shared
           let uHints := if own == .unique then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
           let ctx := consumeOwnedArgs ctx args
           let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x, uniqueHintFVars := uHints }
@@ -1694,7 +1701,7 @@ partial def translateToCore (d : Decl .impure)
           let x ← mintVar ld.binderName true isND
           unifyVars x yid
           markStructVar x
-          let own : Verification.ParamOwn := if ld.isUnique || isND then .unique else .shared
+          let own : Verification.ParamOwn := if ld.isUniqueAtUse || isND then .unique else .shared
           let uHints := if own == .unique then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
           let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x, uniqueHintFVars := uHints }
           return .letDecl x own (some x) (.reset n yid) (← go ctx' k)
@@ -1714,7 +1721,7 @@ partial def translateToCore (d : Decl .impure)
             preBinds := preBinds ∘ w
             cargs := cargs ++ [ca]
             argUniqs := argUniqs ++ [isU]
-          let own : Verification.ParamOwn := if ld.isUnique || isND || seedClaim then .unique else .shared
+          let own : Verification.ParamOwn := if ld.isUniqueAtUse || isND || seedClaim then .unique else .shared
           let uHints := if own == .unique then ctx.uniqueHintFVars.insert ld.fvarId else ctx.uniqueHintFVars
           let ctx := consumeOwnedArgs ctx args
           let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x, uniqueHintFVars := uHints }
@@ -1746,7 +1753,7 @@ partial def translateToCore (d : Decl .impure)
           let cs ← liftM (m := IO) calleesBox.get
           liftM (m := IO) <| calleesBox.set (cs.push {
             name := stubName, params := stubParams, resultOwn := .shared, resultTyNode? := none })
-          let own : Verification.ParamOwn := if ld.isUnique then .unique else .shared
+          let own : Verification.ParamOwn := if ld.isUniqueAtUse then .unique else .shared
           let ctx := consumeOwnedArgs ctx args
           let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
           return preBinds (.letDecl x own (some x) (.pap stubName papArgs) (← go ctx' k))
@@ -1796,7 +1803,7 @@ partial def translateToCore (d : Decl .impure)
               if isObjArg then unifyVars pid vid
               stubParams := stubParams ++ [(pid, if isObjArg then some pid else none, .shared, true)]
               callArgs := callArgs ++ [.var vid]
-          let resOwn : Verification.ParamOwn := if retObj && (ld.isUnique || isND || seedClaim) then .unique else .shared
+          let resOwn : Verification.ParamOwn := if retObj && (ld.isUniqueAtUse || isND || seedClaim) then .unique else .shared
           let cs ← liftM (m := IO) calleesBox.get
           liftM (m := IO) <| calleesBox.set (cs.push {
             name := stubName, params := stubParams, resultOwn := resOwn,
@@ -1878,7 +1885,7 @@ partial def translateToCore (d : Decl .impure)
               let ctx' := { ctx with varMap := ctx.varMap.insert ld.fvarId x }
               return preWrap (tagChk (.letDecl x .shared none (.copy yid) (← go ctx' k)))
             let isClaim := tagKind == .claim
-            if isClaim || (tagKind == .uniqMarker && ld.isUnique) then
+            if isClaim || (tagKind == .uniqMarker && ld.isUniqueAtUse) then
               -- `claim%` / verified `uniq:` marker: requires unique ownership of `y` and transfers
               -- it to `x` via a `.unique`-requiring identity callee.
               let x ← mintVar ld.binderName true (isND || ctx.nonDownVars.contains y)
@@ -1941,7 +1948,7 @@ partial def translateToCore (d : Decl .impure)
               | _, _ => false
             else false
           let retUniq ← do
-            if arraySwapUniq || (f == `UniqueTask.take && ld.isUnique) then pure true
+            if arraySwapUniq || (f == `UniqueTask.take && ld.isUniqueAtUse) then pure true
             else calleeResultIsUnique f sig? args.size
           let x ← mintVar ld.binderName retObj isND
           let stubName := s!"{f}@{x}"
@@ -2016,9 +2023,9 @@ partial def translateToCore (d : Decl .impure)
             stubParams := stubParams ++ [(pid, pidOpt, pOwn, true)]
             callArgs := callArgs ++ [ca]
           let stubResOwn : Verification.ParamOwn :=
-            if retObj && (ld.isUnique || retUniq || isND) then .unique else .shared
+            if retObj && (ld.isUniqueAtUse || retUniq || isND) then .unique else .shared
           let letOwn : Verification.ParamOwn :=
-            if retObj && (ld.isUnique || retUniq || isND || seedClaim) then .unique else .shared
+            if retObj && (ld.isUniqueAtUse || retUniq || isND || seedClaim) then .unique else .shared
           let cs ← liftM (m := IO) calleesBox.get
           liftM (m := IO) <| calleesBox.set (cs.push {
             name := stubName,
@@ -2050,7 +2057,7 @@ partial def translateToCore (d : Decl .impure)
           let pOwn : Verification.ParamOwn :=
             if !isObj then .shared
             else if p.borrow then .borrowed
-            else if p.isUnique || isND || seedClaim || isReturnJpUniq then .unique
+            else if p.isUniqueAtUse || isND || seedClaim || isReturnJpUniq then .unique
             else .shared
           if p.borrow then bodyBorrowed := bodyBorrowed.insert p.fvarId
           if pOwn == .unique then bodyUniqHints := bodyUniqHints.insert p.fvarId
@@ -2849,7 +2856,7 @@ def checkDecl (d : Decl .impure) (forceTrack : Bool := false)
   let claimTracked := collectClaimTracked body
   let hasTracked :=
     forceTrack || !nonDownVars.isEmpty || !claimTracked.isEmpty ||
-    d.resultOwn == .unique || d.params.any (·.isUnique) || codeHasUnique body
+    d.resultOwn == .unique || d.params.any (·.isUniqueAtUse) || codeHasUnique body
   unless hasTracked do return (#[], 0, 0)
   let tr ← translateToCore d closedStrs
   -- What the verified core is given, so that a verdict can be replayed outside the compiler.
@@ -2867,7 +2874,7 @@ def checkDecl (d : Decl .impure) (forceTrack : Bool := false)
 partial def collectTrackedVars (d : Decl .impure) (nonDownVars : FVarIdSet)
     (code : Code .impure) : FVarIdSet :=
   let init := d.params.foldl (init := ({} : FVarIdSet)) fun acc p =>
-    if p.isUnique || nonDownVars.contains p.fvarId then
+    if p.isUniqueAtUse || nonDownVars.contains p.fvarId then
       acc.insert p.fvarId
     else acc
   go init code
@@ -2879,13 +2886,13 @@ where
         | .oproj _ parent => acc.contains parent
         | _ => false
       let acc :=
-        if ld.isUnique || nonDownVars.contains ld.fvarId || fromParent then
+        if ld.isUniqueAtUse || nonDownVars.contains ld.fvarId || fromParent then
           acc.insert ld.fvarId
         else acc
       go acc k
     | .jp jd k =>
       let acc := jd.params.foldl (init := acc) fun a p =>
-        if p.isUnique || nonDownVars.contains p.fvarId then a.insert p.fvarId else a
+        if p.isUniqueAtUse || nonDownVars.contains p.fvarId then a.insert p.fvarId else a
       go (go acc jd.value) k
     | .cases cs => cs.alts.foldl (init := acc) fun a alt => go a alt.getCode
     | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k

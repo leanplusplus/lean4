@@ -53,6 +53,8 @@ structure SavedContext where
   levelNames      : List Name
   fixedTermElabs  : Array FixedTermElabRef
   checkDeprecated : Core.DeprecationCheck
+  /-- `Context.inertMarksOk` where the elaboration was put off: it is resumed under the same rule. -/
+  inertMarksOk    : Bool := false
 
 /-- The kind of a tactic metavariable, used for additional error reporting. -/
 inductive TacticMVarKind
@@ -369,6 +371,12 @@ structure Context where
   of free variables tagged with `isAuxDecl`). We store the `Syntax` using `mkRecAppWithSyntax`.
   We use the `Syntax` object to produce better error messages at `Structural.lean` and `WF.lean`. -/
   saveRecAppSyntax : Bool := true
+  /--
+  Set while the statement or the proof of a theorem, or the proof of any other proposition, is
+  elaborated. A `@*` mark there is erased and promises nothing, so the errors for a mark that
+  the uniqueness check does not read are not raised.
+  -/
+  inertMarksOk : Bool := false
   /--
   If `holesAsSyntheticOpaque` is `true`, then we mark metavariables associated
   with `_`s as `syntheticOpaque` if they do not occur in patterns.
@@ -1454,6 +1462,7 @@ def saveContext : TermElabM SavedContext :=
     levelNames      := (← get).levelNames
     fixedTermElabs  := (← read).fixedTermElabs
     checkDeprecated := (← readThe Core.Context).checkDeprecated
+    inertMarksOk    := (← read).inertMarksOk
   }
 
 /--
@@ -1465,6 +1474,7 @@ def withSavedContext (savedCtx : SavedContext) (x : TermElabM α) : TermElabM α
         macroStack := savedCtx.macroStack,
         errToSorry := savedCtx.errToSorry,
         fixedTermElabs := savedCtx.fixedTermElabs,
+        inertMarksOk := savedCtx.inertMarksOk,
       }) <|
     withTheReader Core.Context (fun ctx => { ctx.setOptions savedCtx.options with
         openDecls := savedCtx.openDecls, checkDeprecated := savedCtx.checkDeprecated }) <|

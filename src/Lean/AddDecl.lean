@@ -333,12 +333,59 @@ where
       catch _ => pure ()
 
 /--
+`Expr.hasMarkedArrow`, not counting a marked function type that is a proposition or sits inside
+one (`Decidable (∀ (xs : @* Array Nat), xs = xs)`): a proposition is no function that runs, and
+its proofs are erased.
+-/
+partial def Meta.hasMarkedArrowOutsideProp (e : Expr) : MetaM Bool := do
+  if !e.hasMarkedArrow then return false
+  -- The type may name what is not declared yet (the type a constructor builds).
+  if (← (try Meta.isProp e catch _ => pure false)) then return false
+  match e with
+  | .forallE .. => return true
+  | .mdata _ b =>
+    if (isMarkedUnique e || isMarkedUniqueIf e) && b.consumeMData.isForall then return true
+    hasMarkedArrowOutsideProp b
+  | .app f a => hasMarkedArrowOutsideProp f <||> hasMarkedArrowOutsideProp a
+  | .lam n d b bi =>
+    hasMarkedArrowOutsideProp d <||>
+      Meta.withLocalDecl n bi d fun x => hasMarkedArrowOutsideProp (b.instantiate1 x)
+  | .letE n t v b _ =>
+    hasMarkedArrowOutsideProp t <||> hasMarkedArrowOutsideProp v <||>
+      Meta.withLetDecl n t v fun x => hasMarkedArrowOutsideProp (b.instantiate1 x)
+  | .proj _ _ b => hasMarkedArrowOutsideProp b
+  | _ => return false
+
+/--
+`Expr.inertUniqueMark?` for the signature `type`, not counting what is a proposition: a binder
+whose type is one (a hypothesis, a law of a class), a proposition inside a binder or result type,
+or the whole signature. A proof is erased, so a mark there promises nothing.
+-/
+def Meta.inertUniqueMark? (type : Expr) : MetaM (Option Name) := do
+  if type.inertUniqueMark?.isNone then return none
+  -- The type may name what is not declared yet (the type a constructor builds).
+  let isProp (e : Expr) : MetaM Bool := do try Meta.isProp e catch _ => pure false
+  if (← isProp type) then return none
+  Meta.forallTelescope type fun xs body => do
+    for x in xs do
+      let decl ← x.fvarId!.getDecl
+      if (← hasMarkedArrowOutsideProp decl.type) then return some decl.userName
+    if (← hasMarkedArrowOutsideProp body) then return some .anonymous
+    return none
+
+/--
 Adds the given declaration to the environment's private scope, deriving a suitable presentation in
 the public scope if under the module system and if the declaration is not private. If `forceExpose`
 is true, exposes the declaration body, i.e. preserves the full representation in the public scope,
 independently of `Environment.isExporting` and even for theorems.
 -/
 def addDecl (decl : Declaration) (forceExpose := false) : CoreM Unit := do
+  -- A field of function type with a mark inside it would be accepted and never checked.
+  if let .inductDecl _ _ types _ := decl then
+    for type in types do
+      for ctor in type.ctors do
+        if let some binder ← (Meta.inertUniqueMark? ctor.type).run' then
+          throwError (inertUniqueMarkMsg binder)
   -- `@*`, `@*?`, and `@pub` marks are kept beside the declaration, not in its type.
   let (decl, uniqueMarked, secretMarked) := decl.takeCompilerMarks
   addDeclCore decl forceExpose

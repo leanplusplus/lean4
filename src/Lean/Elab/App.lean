@@ -1411,6 +1411,15 @@ def elabAppArgs (f : Expr) (namedArgs : Array NamedArg) (args : Array Arg)
   let resultIsOutParamSupport := ((← getEnv).contains ``Lean.Internal.coeM) && resultIsOutParamSupport && !explicit
   let fType ← inferType f
   let fType ← instantiateMVars fType
+  -- The callback of a task primitive owns its argument, and the signature of the primitive says
+  -- so. Its recorded signature is used, so that a `fun` passed there may repeat the mark.
+  let fType ← match f with
+    | .const declName us =>
+      if isUniqueCallbackPrim declName then
+        let info ← getConstInfo declName
+        pure <| (markedType (← getEnv) info).instantiateLevelParams info.levelParams us
+      else pure fType
+    | _ => pure fType
   withTraceNodeBefore `Elab.app.args
     (fun _ => do
       let mut msgs := #[]

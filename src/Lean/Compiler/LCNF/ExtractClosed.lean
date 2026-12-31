@@ -14,6 +14,7 @@ import Lean.Compiler.LCNF.ElimDead
 import Lean.Compiler.LCNF.DependsOn
 import Lean.Compiler.LCNF.NonDowngradeable
 import Lean.Compiler.LCNF.Secret.Basic
+import Lean.Compiler.LCNF.Uniqueness.Contract
 meta import Init.Data.FloatArray.Basic
 
 public section
@@ -200,7 +201,8 @@ partial def visitCode (code : Code .pure) : M (Code .pure) := do
   match code with
   | .let decl k =>
     -- The uniqueness check accepted the function because this value is fresh on every run.
-    if decl.isUnique || isNonDowngradeableMonoType (← getEnv) decl.type then
+    if decl.isUnique || Uniqueness.isPinnedLet (← getEnv) decl.fvarId ||
+        isNonDowngradeableMonoType (← getEnv) decl.type then
       return code.updateLet! decl (← visitCode k)
     let visitLetDefault := do
       if let some (decl, k) ← searchArrayLiteral decl k then
