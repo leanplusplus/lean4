@@ -89,6 +89,8 @@ def saveImpure : Pass where
     let decl ← normalizeFVarIds decl
     decl.saveImpure
     modifyEnv fun env => recordFinalImpureDecl env decl.name
+    if Uniqueness.elideExclusiveRequested (← getOptions) then
+      modifyEnv (Uniqueness.markElideExclusive · decl.name)
     return decl
   shouldAlwaysRunCheck := true
 

@@ -266,7 +266,7 @@ open Lean.Compiler.LCNF.Verification
 private def mapOwn : LCNF.Ownership → Verification.ParamOwn
   | .shared => .shared
   | .borrowed => .borrowed
-  | .unique | .stackLocal => .unique
+  | .unique | .uniqueAtUse | .stackLocal => .unique
 
 private def correspLayouts : Verification.LayoutEnv :=
   [ ("StackAllocCorrespondence.Pair64",     { fields := [], numBytes := 16 })

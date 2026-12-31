@@ -100,6 +100,31 @@ def Expr.hasPublicMarks (e : Expr) : Bool :=
 def Expr.hasCompilerMarks (e : Expr) : Bool :=
   (e.find? fun e => isMarkedUnique e || isMarkedUniqueIf e || isMarkedPublic e).isSome
 
+/-- Whether `e` contains a function type that carries a `@*` or `@*?` mark, on it or inside it. -/
+def Expr.hasMarkedArrow (e : Expr) : Bool :=
+  e.hasUniqueMarks && (e.find? fun e =>
+    (e.isForall && e.hasUniqueMarks) ||
+    ((isMarkedUnique e || isMarkedUniqueIf e) && e.consumeMData.isForall)).isSome
+
+/--
+The binder of the signature `type` whose type holds a mark that nothing reads, the anonymous name
+for the result. The uniqueness check reads a mark on a parameter and on the result of a
+declaration, also on a type argument there (`Array (@* ByteArray)`), but not one in the type of a
+function that is passed or stored as a value.
+-/
+def Expr.inertUniqueMark? : Expr → Option Name
+  | .forallE n d b _ => if d.hasMarkedArrow then some n else b.inertUniqueMark?
+  | e => if e.hasMarkedArrow then some .anonymous else none
+
+/-- The task primitives: the check knows their callback by name, and their signature states it. -/
+def isUniqueCallbackPrim (declName : Name) : Bool :=
+  declName == `Task.spawnUnique || declName == `UniqueTask.spawn ||
+  declName == `BaseIO.asTaskUnique || declName == `EIO.asTaskUnique || declName == `IO.asTaskUnique
+
+def inertUniqueMarkMsg (binder : Name) : String :=
+  let loc := if binder.isAnonymous || binder.hasMacroScopes then "" else s!" (in the type of `{binder}`)"
+  s!"`@*` inside a function type is not checked yet{loc}: a function that is passed or stored as a value takes shared arguments. Remove the mark, or put it on a parameter or on the result of a definition"
+
 /--
 The signature of a definition as it was written, with its `@*` and `@*?` marks. The type the
 environment holds for the definition has none: type checking, unification and every tactic see

@@ -128,6 +128,16 @@ open Meta
   let x : Term := ⟨stx[2]⟩
   elabTerm (← `(lcDeclassify $reason $x)) expectedType?
 
+/--
+A function type with a `@*` mark that is written in `(e : T)` or `show T from e` is the type of a
+function used as a value, which takes shared arguments: nothing reads the mark. A proposition, and
+anything inside a theorem or a proof, is exempt.
+-/
+private def throwIfInertMarkedArrow (typeStx : Syntax) (type : Expr) : TermElabM Unit := do
+  if type.hasMarkedArrow && !(← read).inertMarksOk then
+    unless (← isProp type) do
+      throwErrorAt typeStx (inertUniqueMarkMsg .anonymous)
+
 @[builtin_macro Lean.Parser.Term.show] def expandShow : Macro := fun stx =>
   match stx with
   | `(show $type by%$b $tac) => `(show $type from by%$b $tac)
@@ -145,12 +155,14 @@ open Meta
       show Nat from 0
     ```
     -/
+    let typeStx := type
     let type ← withSynthesize (postpone := .yes) do
       let type ← elabType type
       if let some expectedType := expectedType? then
         -- Recall that a similar approach is used when elaborating applications
         discard <| isDefEq expectedType type
       return type
+    throwIfInertMarkedArrow typeStx type
     /-
     Recall that we do not use the same approach used to elaborate type ascriptions.
     For the `($val : $type)` notation, we just elaborate `val` using `type` and
@@ -449,7 +461,9 @@ where
 
 @[builtin_term_elab typeAscription] def elabTypeAscription : TermElab
   | `(($e : $type)), _ => do
+    let typeStx := type
     let type ← withSynthesize (postpone := .yes) <| elabType type
+    throwIfInertMarkedArrow typeStx type
     let e ← elabTerm e type
     ensureHasType type e
   | `(($e :)), expectedType? => do

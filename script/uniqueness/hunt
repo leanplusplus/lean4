@@ -21,6 +21,10 @@ the size up to which the compiler inlines a function nobody asked it to inline.
   `doc/dev/uniqueness.md`).
 * *Accepted only with other attributes* counts the reverse. That is by design: an `@[inline]`
   function is checked where it is used.
+
+The fuzzers compile with `compiler.unique.elideExclusive` unless `HUNT_ELIDE=0` is set; with it
+every program is compiled with the default options, so the check reads the code that has the
+exclusivity guards in it. `HUNT_MARKERS=manual` turns the compiler's contract markers off.
 """
 import concurrent.futures, json, os, subprocess, sys
 

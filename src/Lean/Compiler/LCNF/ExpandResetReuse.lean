@@ -11,6 +11,7 @@ import Lean.Compiler.LCNF.PhaseExt
 import Lean.Compiler.LCNF.StackAlloc
 import Lean.Compiler.LCNF.ToImpureType
 import Lean.Compiler.LCNF.Uniqueness.Instrument
+import Lean.Compiler.LCNF.Secret.Basic
 import Init.While
 
 /-!
@@ -276,6 +277,10 @@ def UniqueTrack.join (a b : UniqueTrack) : UniqueTrack := Id.run do
 
 structure UniqueResetScan where
   uniqueResets : FVarIdHashSet := {}
+  /-- Variables that hold a cell this function allocated itself and did not let escape. -/
+  fresh : FVarIdHashSet := {}
+  /-- Unique resets whose target is unique by a `@*` promise, not by construction. -/
+  promisedResets : FVarIdHashSet := {}
   jpParams : Std.HashMap FVarId (Array (Param .impure)) := {}
   jpTracks : Std.HashMap FVarId UniqueTrack := {}
 
@@ -283,21 +288,32 @@ structure UniqueResetScan where
 Collect `reset` `LetDecl.fvarId`s whose target is statically unique (`own == .unique`) and has not
 been downgraded by an `inc`, a non-lending `.fap` call/borrow, a `.pap`/closure/ctor/oset escape,
 or a join-point alias (except a single-owner `oproj` handoff whose parent was already dropped).
+
+The second component holds the resets among them that need an exclusivity guard: the target is
+unique because a `@*` contract says so, which an `@[extern]`/`@[export]` boundary can get wrong,
+and the declaration is not compiled with `compiler.unique.elideExclusive`. A cell this function
+allocated itself (`collectNonEscapingFreshCtors`, and what is reused from it) needs none.
 -/
 partial def collectUniqueResets (decl : Decl .impure) (code : Code .impure)
     (sccNames : NameSet := ({} : NameSet).insert decl.name)
     (isRecScc : Bool := StackAlloc.hasSccCallCycle #[decl]) :
-    CompilerM FVarIdHashSet := do
+    CompilerM (FVarIdHashSet × FVarIdHashSet) := do
   if isBoxedName decl.name || Uniqueness.compiler.unique.debug.get (← getOptions) ||
       Uniqueness.isFailedDecl (← getEnv) decl.name then
-    return {}
+    return ({}, {})
   let nonEscapingFresh ← StackAlloc.collectNonEscapingFreshCtors decl code sccNames isRecScc
   let mut init : UniqueTrack := { uniqueVars := nonEscapingFresh }
   for p in decl.params do
     if p.isUnique then
       init := { init with uniqueVars := init.uniqueVars.insert p.fvarId }
-  let (_, scan) ← (visit init code).run {}
-  return scan.uniqueResets
+  let (_, scan) ← (visit init code).run { fresh := nonEscapingFresh }
+  -- The options in scope are those of the declaration, as in `saveImpure`. Constant-time code
+  -- gets no guard: the test is a branch `lean-bincheck` does not allow there, and its cold path
+  -- would copy a secret.
+  let guarded :=
+    if scan.promisedResets.isEmpty || Uniqueness.elideExclusiveRequested (← getOptions) ||
+        Secret.isSecretFnOrHelper (← getEnv) decl.name then {} else scan.promisedResets
+  return (scan.uniqueResets, guarded)
 where
   visit (tr : UniqueTrack) (c : Code .impure) : StateRefT UniqueResetScan CompilerM Unit := do
     match c with
@@ -339,7 +355,10 @@ where
                 tr := tr.downgradeVar y
       | .reset _ orig =>
         if tr.uniqueVars.contains orig && !tr.downgraded.contains orig && !tr.pendingHandoff.contains orig then
-          modify fun s => { s with uniqueResets := s.uniqueResets.insert ld.fvarId }
+          modify fun s =>
+            let s := { s with uniqueResets := s.uniqueResets.insert ld.fvarId }
+            if s.fresh.contains orig then { s with fresh := s.fresh.insert ld.fvarId }
+            else { s with promisedResets := s.promisedResets.insert ld.fvarId }
           tr := { tr with
             uniqueVars := tr.uniqueVars.insert ld.fvarId
             downgraded := tr.downgraded.insert orig
@@ -348,6 +367,8 @@ where
         else
           tr := tr.downgradeVar orig
       | .reuse tok _ _ args =>
+        if (← get).fresh.contains tok then
+          modify fun s => { s with fresh := s.fresh.insert ld.fvarId }
         tr := tr.downgradeVar tok
         for a in args do
           tr := tr.downgradeArg a
@@ -475,6 +496,8 @@ where
 
 structure ExpandState where
   uniqueResets : FVarIdHashSet := {}
+  /-- The unique resets that get an exclusivity guard (`Uniqueness.exclusiveGuardTarget?`). -/
+  guardedResets : FVarIdHashSet := {}
   mutatedVars : FVarIdHashSet := {}
 
 abbrev ExpandM := StateRefT ExpandState CompilerM
@@ -662,6 +685,12 @@ where
     if didMutate then
       modify fun s => { s with mutatedVars := s.mutatedVars.insert origAllocId }
     let mut ds := ds
+    if (← get).guardedResets.contains decl.fvarId then
+      -- Before any field is released: the guard may replace the cell by a copy that holds its
+      -- own reference to every field. Every pass reads it as an `isShared` nobody looks at.
+      let guard ← mkLetDecl (← mkFreshBinderName Uniqueness.exclusiveGuardName) uint8
+        (.isShared origAllocId)
+      ds := ds.push (.let guard)
     for h : idx in 0...mask.size do
       if mask[idx].isSome then
         continue
@@ -735,8 +764,8 @@ def Decl.expandResetReuse (decl : Decl .impure)
     (isRecScc : Bool := StackAlloc.hasSccCallCycle #[decl]) : CompilerM (Decl .impure) := do
   if (← getConfig).resetReuse then
     let value ← decl.value.mapCodeM fun code => do
-      let uniqueResets ← collectUniqueResets decl code sccNames isRecScc
-      code.expandResetReuse #[] decl.type |>.run' { uniqueResets }
+      let (uniqueResets, guardedResets) ← collectUniqueResets decl code sccNames isRecScc
+      code.expandResetReuse #[] decl.type |>.run' { uniqueResets, guardedResets }
     let decl := { decl with value }
     return decl
   else

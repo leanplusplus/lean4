@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Compiler.IR.CompilerM
 public import Lean.Compiler.IR.ToIRType
+import Lean.Compiler.LCNF.Uniqueness.Instrument
 
 public section
 
@@ -79,6 +80,9 @@ def lowerParam (p : LCNF.Param .impure) : M Param := do
 @[inline]
 def lowerCtorInfo (i : LCNF.CtorInfo) : CtorInfo :=
   ⟨i.name, i.cidx, i.size, i.usize, i.ssize⟩
+
+/-- `Lean.Internal.ensureExclusiveCtor`, by name: the modules before `Init.Util` do not have it. -/
+def ensureExclusiveName : Name := `Lean.Internal.ensureExclusiveCtor
 
 mutual
 partial def lowerCode (c : LCNF.Code .impure) : M FnBody := do
@@ -167,7 +171,22 @@ partial def lowerLet (decl : LCNF.LetDecl .impure) (k : LCNF.Code .impure) : M F
     withGetFVarValue var fun var => do
       continueLet (.unbox var)
   | .isShared var =>
-    withGetFVarValue var fun var => do
+    if (Lean.Compiler.LCNF.Uniqueness.exclusiveGuardTarget? decl).isSome &&
+        (← getEnv).contains ensureExclusiveName then
+      -- The guard before a write in place to a `@*` structure. The C emitter assigns to the
+      -- variable; here the code that follows gets a new one. The guard dominates every use of
+      -- the cell that comes after it, and the old binding is put back for the code that is
+      -- lowered later and is not after it (the other alternatives of an enclosing `cases`).
+      let old ← getFVarValue var
+      let .var x := old | mkErased ()
+      let x' : VarId ← modifyGet fun s =>
+        let x' : VarId := { idx := s.nextVarId }
+        (x', { s with vars := s.vars.insert var (.var x'), nextVarId := s.nextVarId + 1 })
+      bindErased decl.fvarId
+      let body ← lowerCode k
+      modify fun s => { s with vars := s.vars.insert var old }
+      return .vdecl x' .object (.fap ensureExclusiveName #[.erased, .var x]) body
+    else withGetFVarValue var fun var => do
       continueLet (.isShared var)
   | .erased => mkErased ()
 where

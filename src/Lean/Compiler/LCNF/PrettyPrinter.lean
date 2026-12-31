@@ -101,6 +101,7 @@ def ppOwnership : Ownership → String
   | .borrowed => "@&"
   | .unique => "@*"
   | .stackLocal => "@stack "
+  | .uniqueAtUse => "@*use "
 
 def ppParam (param : Param pu) : M Format := do
   let own := ppOwnership param.own

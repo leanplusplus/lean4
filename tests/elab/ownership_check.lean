@@ -85,17 +85,19 @@ set_option compiler.ownership.testFault "dupdec" in
 @[noinline] def takeFstClean (p : @* UniquePair) : @* ByteArray :=
   put p.fst 1
 
-/-! `@*` return hits `expandUnique` directly (no `isShared`, no `reuseFailAlloc`). -/
+/-! `@*` return hits `expandUnique` directly: no `reuseFailAlloc`, and the `isShared` is the
+guard before the write in place, whose result nothing reads (`lean_ctor_ensure_exclusive` in C). -/
 set_option trace.Compiler.result true in
 /--
-trace: [Compiler.result] size: 6
+trace: [Compiler.result] size: 7
     def bumpFresh x : @*obj :=
       let @*b := mkBox x;
       let a := sproj[0, 0] b;
       let b := sproj[0, 8] b;
-      let _x.1 := 1;
-      let _x.2 := UInt64.add a _x.1;
-      sset b[0, 0] := _x.2;
+      let exclusiveGuard.1 := isShared b;
+      let _x.2 := 1;
+      let _x.3 := UInt64.add a _x.2;
+      sset b[0, 0] := _x.3;
       return b
 [Compiler.result] size: 3
     def bumpFresh._boxed x : obj :=

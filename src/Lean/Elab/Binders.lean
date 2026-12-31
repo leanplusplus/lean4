@@ -406,6 +406,8 @@ structure State where
   lctx          : LocalContext
   localInsts    : LocalInstances
   expectedType? : Option Expr := none
+  /-- The types of the binders that carry a `@*` mark nothing reads. Reported once the body is known. -/
+  inertMarks    : Array Syntax := #[]
 
 private def propagateExpectedType (fvar : Expr) (fvarType : Expr) (s : State) : TermElabM State := do
   match s.expectedType? with
@@ -420,6 +422,13 @@ private def propagateExpectedType (fvar : Expr) (fvarType : Expr) (s : State) : 
     | _ =>
       return { s with expectedType? := none }
 
+/-- Whether the expected type states a mark on the next binder, as a definition's own signature does. -/
+private def expectsMarkedBinder (s : State) : TermElabM Bool := do
+  let some expectedType := s.expectedType? | return false
+  match (← whnfForall expectedType) with
+  | .forallE _ d _ _ => return d.hasUniqueMarks
+  | _ => return false
+
 private partial def elabFunBinderViews (binderViews : Array BinderView) (i : Nat) (s : State) : TermElabM State := do
   if h : i < binderViews.size then
     let binderView := binderViews[i]
@@ -427,6 +436,15 @@ private partial def elabFunBinderViews (binderViews : Array BinderView) (i : Nat
     withRef binderView.type <| withLCtx s.lctx s.localInsts do
       let type ← elabType binderView.type
       registerFailedToInferBinderTypeInfo type binderView
+      -- A function value takes shared arguments: a mark on its binder is read by nothing, unless
+      -- it restates the signature of the definition this `fun` is the body of. Only a mark on the
+      -- binder itself, or on a function type in it, claims that: `Array (@* ByteArray)` describes
+      -- the elements. Whether it is an error is decided when the body is known (`elabFun`).
+      let s ← if (isMarkedUnique type || isMarkedUniqueIf type || type.hasMarkedArrow) &&
+          !(← read).inertMarksOk && !(← expectsMarkedBinder s) then
+        pure { s with inertMarks := s.inertMarks.push binderView.type }
+      else
+        pure s
       let fvarId ← mkFreshFVarId
       let fvar  := mkFVar fvarId
       let s     := { s with fvars := s.fvars.push fvar }
@@ -459,15 +477,29 @@ partial def elabFunBindersAux (binders : Array Syntax) (i : Nat) (s : State) : T
 
 end FunBinders
 
-def elabFunBinders (binders : Array Syntax) (expectedType? : Option Expr) (x : Array Expr → Option Expr → TermElabM α) : TermElabM α :=
+def inertFunBinderMarkMsg : String :=
+  "`@*` on a `fun` binder is not checked: a function value takes shared arguments. Remove the mark (the callback of `Task.spawnUnique` owns its argument without it), or put it on a parameter of a definition"
+
+/--
+`elabFunBinders`, also passing the types of the binders that carry a `@*` mark nothing reads.
+The caller reports them unless the body is a type or a proof.
+-/
+def elabFunBindersCore (binders : Array Syntax) (expectedType? : Option Expr)
+    (x : Array Expr → Option Expr → Array Syntax → TermElabM α) : TermElabM α :=
   if binders.isEmpty then
-    x #[] expectedType?
+    x #[] expectedType? #[]
   else do
     let lctx ← getLCtx
     let localInsts ← getLocalInstances
     let s ← FunBinders.elabFunBindersAux binders 0 { lctx, localInsts, expectedType? }
     withLCtx s.lctx s.localInsts do
-      x s.fvars s.expectedType?
+      x s.fvars s.expectedType? s.inertMarks
+
+def elabFunBinders (binders : Array Syntax) (expectedType? : Option Expr) (x : Array Expr → Option Expr → TermElabM α) : TermElabM α :=
+  elabFunBindersCore binders expectedType? fun xs expectedType? inertMarks => do
+    if h : 0 < inertMarks.size then
+      throwErrorAt inertMarks[0] inertFunBinderMarkMsg
+    x xs expectedType?
 
 def expandWhereDecls (whereDecls : Syntax) (body : Syntax) : MacroM Syntax :=
   match whereDecls with
@@ -682,11 +714,18 @@ open Lean.Elab.Term.Quotation in
     -- we still need to call `expandFunBinders` once to obtain `binders` in a normal form
     -- expected by `elabFunBinder`.
     let (binders, body, _) ← liftMacroM <| expandFunBinders binders body
-    elabFunBinders binders expectedType? fun xs expectedType? => do
+    elabFunBindersCore binders expectedType? fun xs expectedType? inertMarks => do
       /- We ensure the expectedType here since it will force coercions to be applied if needed.
           If we just use `elabTerm`, then we will need to a coercion `Coe (α → β) (α → δ)` whenever there is a coercion `Coe β δ`,
           and another instance for the dependent version. -/
       let e ← elabTermEnsuringType body expectedType?
+      -- A `fun` whose body is a type or a proof is never run: the binder notations (`∃ x : T, p`,
+      -- `{x : T // p}`, `(x : T) × β x`) and the functions inside a proof.
+      if h : 0 < inertMarks.size then
+        let eType ← instantiateMVars (← inferType e)
+        let isType := (← whnf eType).isSort
+        unless isType || (← isProp eType) do
+          throwErrorAt inertMarks[0] inertFunBinderMarkMsg
       mkLambdaFVars xs e
   | _ => throwUnsupportedSyntax
 
@@ -802,6 +841,11 @@ def elabLetDeclAux (id : Syntax) (binders : Array Syntax) (typeStx : Syntax) (va
         mkLambdaFVars fvars val (usedLetOnly := false)
       let type ← mkForallFVars fvars type
       pure (type, val, binders)
+  -- A local function takes shared arguments, so nothing reads a mark in its type. A local
+  -- proposition (`have h : ∀ (c : @* ByteArray), …`) is no function that runs.
+  if type.hasMarkedArrow && !(← read).inertMarksOk then
+    unless (← isProp type) do
+      throwErrorAt id (inertUniqueMarkMsg id.getId)
   let kind := .ofBinderName id.getId
   trace[Elab.let.decl] "{id.getId} : {type} := {val}"
   let result ←

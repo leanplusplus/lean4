@@ -38,6 +38,7 @@ error: ownership [E0003]: in `falseClaimPoly._redArg`, `p` violates uniqueness o
 error: ownership [E0003]: in `falseClaimInst._redArg`, `p` violates uniqueness or aliasing exclusivity (`@*`)
 -/
 #guard_msgs in
+set_option compiler.unique.keepRejected true in
 @[noinline] def falseClaimInst {α : Type} [Inhabited α] (n : Nat) : Nat :=
   let p := mkPairVal n
   let q := bumpPairVal (claim% "mine" p)

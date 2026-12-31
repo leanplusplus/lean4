@@ -3,10 +3,12 @@ Uniqueness annotations: `@* T` on parameters, results, structure fields and type
 
 Each rejected definition is followed by a run with `compiler.unique.debug`, where the contract's
 run-time marker prints `shared RC`: the evidence that the rejection was right. Accepted
-definitions run without a marker printing.
+definitions run without a marker printing. A rejected definition is given no code unless
+`compiler.unique.keepRejected` is set, so the file sets it.
 -/
 
 set_option compiler.unique.debug true
+set_option compiler.unique.keepRejected true
 
 @[noinline] def put (b : @* ByteArray) (x : UInt8) : @* ByteArray :=
   b.push x

@@ -191,8 +191,9 @@ def viaReference (version : UInt8) : IO Nat := do
 #eval viaReference 1
 
 /-!
-A claim that is false is reported where it is made. Read with `get`, the buffer is still held by
-the reference.
+A claim that is false is reported where it is made, and the buffer is copied there, so that what
+follows does not write to a value somebody else holds (a false claim on a structure stops the
+program). Read with `get`, the buffer is still held by the reference.
 -/
 def extendInWrong (r : IO.Ref ByteArray) (payload : ByteArray) : IO Unit := do
   let buf ← r.get

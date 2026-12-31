@@ -9,6 +9,8 @@ was found by `script/uniqueness/fuzz-actions` with every helper inlined.
 -/
 
 set_option compiler.unique.debug true
+/- The rejected programs are run, to show the marker that tells. -/
+set_option compiler.unique.keepRejected true
 
 @[noinline] def newBuf (n : Nat) : BaseIO (@* ByteArray) :=
   pure ((ByteArray.emptyWithCapacity n).push 0)

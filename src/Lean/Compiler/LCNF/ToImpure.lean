@@ -48,7 +48,7 @@ instance : MonadFVarSubstState ToImpureM .pure where
   modifySubst f := modify fun s => { s with subst := f s.subst }
 
 def clampOwn (own : Ownership) (type : Expr) : Ownership :=
-  if own == .unique && !type.isPossibleRef then .shared else own
+  if (own == .unique || own == .uniqueAtUse) && !type.isPossibleRef then .shared else own
 
 def Param.toImpure (p : Param .pure) : ToImpureM (Param .impure) := do
   let type ← toImpureType p.type

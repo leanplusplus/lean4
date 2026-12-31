@@ -158,6 +158,20 @@ structure Cache where
 builtin_initialize cacheExt : EnvExtension Cache ←
   registerEnvExtension (pure {}) (asyncMode := .sync) (replay? := some fun _ _ _ s => s)
 
+/--
+The `let`s of the batch being compiled that a demand of the uniqueness check relied on. Each holds
+a value the check took to be made anew on every run, so `extractClosed` leaves it where it is.
+This is not the ownership stamp: a `let` listed here may have been a second reference when bound.
+-/
+builtin_initialize pinnedLetsExt : EnvExtension FVarIdSet ←
+  registerEnvExtension (pure {}) (asyncMode := .local)
+
+def setPinnedLets (s : FVarIdSet) : CoreM Unit :=
+  modifyEnv (pinnedLetsExt.setState · s)
+
+def isPinnedLet (env : Environment) (x : FVarId) : Bool :=
+  Std.TreeSet.contains (pinnedLetsExt.getState env) x
+
 mutual
 
 /-- Whether a mark is written in the definition of a type, or in those of the types it names. -/

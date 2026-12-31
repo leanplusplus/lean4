@@ -45,12 +45,13 @@ def fromRef (n : Nat) : IO Nat := do
 /-!
 Swapped out of a reference, the value has one holder when the program runs, but `swap` has no
 contract that says so. This is rejected, and it is a limit: a reference cannot hold a unique
-value and give it back.
+value and give it back. `compiler.unique.keepRejected` lets the rejected definition run.
 -/
 /--
 error: `put` needs `b` unique (`@*`), but in `swapRef` the value passed may have another reference
 -/
 #guard_msgs in
+set_option compiler.unique.keepRejected true in
 def swapRef (n : Nat) : IO Nat := do
   let r ← IO.mkRef (mkB n)
   let b ← r.swap ByteArray.empty
