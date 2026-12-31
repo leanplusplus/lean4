@@ -10,6 +10,7 @@ public import Lean.Compiler.LCNF.CompilerM
 import Lean.Compiler.BorrowedAnnotation
 import Lean.Compiler.ExternAttr
 import Lean.Compiler.LCNF.MonoTypes
+import Lean.Compiler.LCNF.ToImpureType
 import Lean.Compiler.LCNF.Secret.Basic
 import Lean.Meta.Basic
 import Lean.Meta.WHNF
@@ -90,6 +91,12 @@ structure IndLayout where
   Nothing can be said about the values at such a parameter's position.
   -/
   opaqueParams : Array Bool
+  /--
+  The field that represents the whole structure at run time, if there is one: the value in `ST.Out`,
+  the result of every `IO` function. Such a structure is not a value of its own. Its shape is that
+  of the field.
+  -/
+  self? : Option Nat := none
   deriving Inhabited
 
 def IndLayout.numKids (l : IndLayout) : Nat := l.numParams + l.marked.size
@@ -109,6 +116,12 @@ structure Contract where
   checks that an arbitrary polymorphic function uses a value of type `α` once.
   -/
   trusted : Bool := false
+  /--
+  For a trusted contract, whether a binder's type names a type parameter that its shape does not
+  list: `α` in `f : Unit → α` or in `x : @* α`. The result may then hold a value of type `α` about
+  which nothing is known.
+  -/
+  hides : Array Bool := #[]
   deriving Inhabited
 
 def Contract.hasMark (c : Contract) : Bool :=
@@ -234,7 +247,8 @@ private def computeLayout (indName : Name) : MetaM (Option IndLayout) := do
     marked := marked'
     opaqueParams := hidden'
     ctors := ctors.push (ctorName, fields)
-  return some { numParams := ind.numParams, marked, ctors, opaqueParams }
+  let self? := (← hasTrivialImpureStructure? indName).map (·.fieldIdx)
+  return some { numParams := ind.numParams, marked, ctors, opaqueParams, self? }
 
 /--
 Run `x` so that it leaves no trace. What is read off a type here holds no variable, and the
@@ -290,6 +304,27 @@ partial def readType (tvars : Array (FVarId × Nat)) (type : Expr) (inherit : Ma
           if fieldType.hasAnyFVar (fun f => xs.any (·.fvarId! == f)) then return .plain
           -- A `@*` field is unique when its structure is. A structure with one field is represented
           -- by that field, but its type is not thereby marked wherever it is written.
+          let fieldType := if m == .none then (peelMarks fieldType .none).1 else fieldType
+          readType tvars fieldType m stack
+      if let some info ← hasTrivialImpureStructure? indName then
+        let some (.ctorInfo ctor) := (← getEnv).find? info.ctorName | return .plain
+        -- A mark on a type that cannot be read still asks for a unique value.
+        let orUnread (ts : TShape) : TShape :=
+          if ts matches .plain && m != .none then .node m #[] else ts
+        let mut declared := ctor.type
+        for _ in *...(info.numParams + info.fieldIdx) do
+          declared := declared.bindingBody!
+        let depth := info.numParams + info.fieldIdx
+        -- A mark in the argument for a parameter, as in `BaseIO (@* α)`, is written by the user of
+        -- the type and counts. One in the structure counts when the structure is marked.
+        if let (.bvar b, _) := peelMarks declared.bindingDomain! then
+          if b < depth && depth - 1 - b < info.numParams then
+            return orUnread (← readType tvars args[depth - 1 - b]! m stack)
+        let ctorType ← instantiateForall ctor.type (args.extract 0 info.numParams)
+        return orUnread <| ← forallTelescope ctorType fun xs _ => do
+          let some x := xs[info.fieldIdx]? | return .plain
+          let fieldType := (← x.fvarId!.getDecl).type
+          if fieldType.hasAnyFVar (fun f => xs.any (·.fvarId! == f)) then return .plain
           let fieldType := if m == .none then (peelMarks fieldType .none).1 else fieldType
           readType tvars fieldType m stack
       let some layout ← getLayout? indName | return .plain
@@ -352,6 +387,7 @@ private def computeContract (declName : Name) : MetaM (Option Contract) := do
     let mut params := #[]
     let mut binderNames := #[]
     let mut borrowed := #[]
+    let mut hides := #[]
     for x in xs do
       let decl ← x.fvarId!.getDecl
       binderNames := binderNames.push decl.userName
@@ -361,8 +397,17 @@ private def computeContract (declName : Name) : MetaM (Option Contract) := do
       -- A trusted primitive may hand a part of it back, which its type says.
       params := params.push (← if isBorrowed && !trusted then pure .plain else
         readType tvars ((annotation? `borrowed decl.type).getD decl.type))
+      let ts := params.back!
+      let relevant ← pure trusted <&&> notM (isTypeFormer x <||> isProp decl.type)
+      hides := hides.push <| relevant && tvars.any fun (tv, i) =>
+        decl.type.containsFVar tv && !ts.mentions i
     let result ← readType tvars body
-    return some { params, binderNames, borrowed, result, trusted }
+    -- What an action returns is not known to come from its arguments.
+    let result ← if result matches .tvar _ then
+        let (head, _) ← headOf body .none
+        pure (if head.getAppFn matches .const .. then .node .none #[result] else result)
+      else pure result
+    return some { params, binderNames, borrowed, result, trusted, hides }
 
 /-!
 ## The built-in table

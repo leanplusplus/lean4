@@ -138,6 +138,7 @@ private def visitLet (decl : LetDecl .pure) : M Unit := do
             -- The result may be, or hold, a part of this argument.
             derive decl.fvarId decl.type fvarId
           else if (← get).derived.contains fvarId then
+            if c.hides[i]?.getD false then derive decl.fvarId decl.type fvarId
             unless c.borrowed[i]?.getD false do keep fvarId
     else
       if (← read).contains declName then modify fun s => { s with guessed := true }
@@ -177,8 +178,9 @@ private partial def visit (code : Code .pure) : M Unit := do
       | .alt ctorName params k =>
         let fields? := layout?.bind (·.fields? ctorName)
         for h : j in *...params.size do
-          let tracked := match fields? with
-            | some fields => !(fields[j]? matches some .untracked)
+          let tracked : Bool := match fields? with
+            | some fields =>
+              !(fields[j]? matches some .untracked) || layout?.any (·.self? == some j)
             | none => true
           if tracked then derive params[j].fvarId params[j].type c.discr
         visit k
