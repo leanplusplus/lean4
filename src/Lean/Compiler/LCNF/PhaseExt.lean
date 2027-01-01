@@ -236,7 +236,7 @@ builtin_initialize localRuntimeInitModExt : PersistentEnvExtension Unit Name Boo
     addEntryFn := fun _ _ => true
     exportEntriesFnEx := fun _ s =>
       let entries := if s then #[()] else #[]
-      { exported := entries, server := entries, «private» := entries }
+      { exported := #[], server := #[], «private» := entries }
     asyncMode := .sync
     replay? := some fun _ newState _ s => s || newState
   }
@@ -246,7 +246,8 @@ def markLocalRuntimeInitMod (env : Environment) : Environment :=
   else localRuntimeInitModExt.addEntry env `local
 
 def modMarkedLocalRuntimeInit (env : Environment) (modIdx : ModuleIdx) : Bool :=
-  !(localRuntimeInitModExt.getModuleEntries env modIdx).isEmpty
+  !(localRuntimeInitModExt.getModuleEntries env modIdx).isEmpty ||
+  !(localRuntimeInitModExt.getModuleIREntries env modIdx).isEmpty
 
 /--
 Tracks modules compiled with `saveImpure` from this compiler version so `EmitC` can distinguish
@@ -259,7 +260,7 @@ builtin_initialize runtimeInitScannedModExt : PersistentEnvExtension Unit Name B
     addEntryFn := fun _ _ => true
     exportEntriesFnEx := fun _ s =>
       let entries := if s then #[()] else #[]
-      { exported := entries, server := entries, «private» := entries }
+      { exported := #[], server := #[], «private» := entries }
     asyncMode := .sync
     replay? := some fun _ newState _ s => s || newState
   }
@@ -269,7 +270,8 @@ def markRuntimeInitScannedMod (env : Environment) : Environment :=
   else runtimeInitScannedModExt.addEntry env `scanned
 
 def modRuntimeInitScanned (env : Environment) (modIdx : ModuleIdx) : Bool :=
-  !(runtimeInitScannedModExt.getModuleEntries env modIdx).isEmpty
+  !(runtimeInitScannedModExt.getModuleEntries env modIdx).isEmpty ||
+  !(runtimeInitScannedModExt.getModuleIREntries env modIdx).isEmpty
 
 def getImpureDeclIndices (env : Environment) (targets : Array Name) : Std.HashMap Name Nat := Id.run do
   let (names, set) := declOrderExt.getState env
