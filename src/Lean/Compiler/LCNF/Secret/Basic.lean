@@ -40,6 +40,16 @@ builtin_initialize secretHelperParamPubExt : MapDeclarationExtension (Array Bool
 def isSecretType (env : Environment) (typeName : Name) : Bool :=
   secretTypeExt.isTagged env typeName
 
+/-- Whether any `@[secret]` type is registered locally or in an imported module. -/
+def hasAnySecretType (env : Environment) : Bool :=
+  !(secretTypeExt.getState env).isEmpty || checkMods 0
+where
+  checkMods (modIdx : Nat) : Bool :=
+    if modIdx >= env.header.moduleData.size then false
+    else if !(secretTypeExt.getModuleEntries env modIdx).isEmpty then true
+    else checkMods (modIdx + 1)
+  termination_by env.header.moduleData.size - modIdx
+
 def isSecretCtor (env : Environment) (ctorName : Name) : Bool :=
   match ctorName with
   | .str p _ => secretTypeExt.isTagged env p

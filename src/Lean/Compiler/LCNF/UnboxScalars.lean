@@ -1466,46 +1466,52 @@ partial def analyzeValueTypeLowering (env : Environment) (decl : Decl .impure)
     `@[secret]` type — catches single-field `@[secret]` structures that erase to `UInt64` in mono IR. -/
 partial def exprMentionsSecretType (env : Environment) (e : Expr)
     (visited : NameSet := {}) (depth : Nat := 0) : Bool :=
-  if depth > 8 then false
-  else match e.consumeMData with
-  | .const n _ =>
-    if Secret.isSecretType env n then true
-    else if visited.contains n then false
-    else
-      let visited := visited.insert n
+  if !Secret.hasAnySecretType env then false
+  else (go e depth).run' visited
+where
+  skipParams (k : Nat) (t : Expr) : Expr :=
+    match k, t with
+    | 0, _ => t
+    | k' + 1, .forallE _ _ b _ => skipParams k' b
+    | _, _ => t
+  checkFields (k : Nat) (t : Expr) (depth : Nat) : StateM NameSet Bool := do
+    match k, t with
+    | 0, _ => return false
+    | k' + 1, .forallE _ d b _ =>
+      if ← go d (depth + 1) then return true
+      checkFields k' b depth
+    | _, _ => return false
+  go (e : Expr) (depth : Nat) : StateM NameSet Bool := do
+    if depth > 8 then return false
+    match e.consumeMData with
+    | .const n _ =>
+      if Secret.isSecretType env n then return true
+      if (← get).contains n then return false
+      modify (·.insert n)
       match env.find? n with
       | some (.defnInfo di) =>
         if di.hints.isAbbrev || di.type.getForallBody.isSort then
-          exprMentionsSecretType env di.value visited (depth + 1)
-        else false
+          go di.value (depth + 1)
+        else return false
       | some (.inductInfo iv) =>
-        iv.ctors.any fun ctorName =>
-          match env.find? ctorName with
-          | some (.ctorInfo cv) =>
-            let rec checkFields (k : Nat) (t : Expr) : Bool :=
-              match k, t with
-              | 0, _ => false
-              | k' + 1, .forallE _ d b _ =>
-                exprMentionsSecretType env d visited (depth + 1) || checkFields k' b
-              | _, _ => false
-            let rec skipParams (k : Nat) (t : Expr) : Expr :=
-              match k, t with
-              | 0, _ => t
-              | k' + 1, .forallE _ _ b _ => skipParams k' b
-              | _, _ => t
-            checkFields cv.numFields (skipParams cv.numParams cv.type)
-          | _ => false
-      | _ => false
-  | .app f a =>
-    exprMentionsSecretType env f visited depth || exprMentionsSecretType env a visited depth
-  | .forallE _ d b _ | .lam _ d b _ =>
-    exprMentionsSecretType env d visited depth || exprMentionsSecretType env b visited depth
-  | .letE _ t v b _ =>
-    exprMentionsSecretType env t visited depth ||
-    exprMentionsSecretType env v visited depth ||
-    exprMentionsSecretType env b visited depth
-  | .proj _ _ s => exprMentionsSecretType env s visited depth
-  | _ => false
+        for ctorName in iv.ctors do
+          if let some (.ctorInfo cv) := env.find? ctorName then
+            if ← checkFields cv.numFields (skipParams cv.numParams cv.type) depth then
+              return true
+        return false
+      | _ => return false
+    | .app f a =>
+      if ← go f depth then return true
+      go a depth
+    | .forallE _ d b _ | .lam _ d b _ =>
+      if ← go d depth then return true
+      go b depth
+    | .letE _ t v b _ =>
+      if ← go t depth then return true
+      if ← go v depth then return true
+      go b depth
+    | .proj _ _ s => go s depth
+    | _ => return false
 
 /-- Analyze a single impure declaration and register its `UnboxReturnShape` and `UnboxSig` if eligible. -/
 def analyzeDecl (decl : Decl .impure) : CompilerM Unit := do

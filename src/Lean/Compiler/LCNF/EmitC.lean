@@ -1119,6 +1119,7 @@ def secretChildEntryForExpr? (env : Environment) (fieldTy : Expr) :
     holding `@[secret]` children, and `Array` of `@[secret]`. -/
 def secretWipeInfoForExpr? (env : Environment) (mty : Expr) :
     CoreM (Option SecretWipeInfo) := do
+  if !Secret.hasAnySecretType env then return none
   let ty := mty.consumeMData
   let .const typeName _ := ty.getAppFn.consumeMData | return none
   if let some w ← secretWipeInfoForType? env typeName then
