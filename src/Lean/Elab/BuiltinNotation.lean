@@ -120,7 +120,7 @@ open Meta
   elabTerm (← `(dbgTraceIfShared $tag $x)) expectedType?
 
 @[builtin_term_elab pub] def elabPub : TermElab := fun stx expectedType? =>
-  return markPublic (← elabTerm stx[1] expectedType?)
+  return markPublic (← elabTerm stx[2] expectedType?)
 
 @[builtin_term_elab declassify] def elabDeclassify : TermElab := fun stx expectedType? => do
   let some _ := stx[1].isStrLit? | throwUnsupportedSyntax
