@@ -1632,7 +1632,8 @@ end
 def stabilizeSummaries : Nat → CheckCtx → AbsState → LCode → JpSummaryMap → JpSummaryMap
   | 0, _, _, _, s => s
   | r + 1, ctx, initSt, lcode, s =>
-    stabilizeSummaries r ctx initSt lcode (inferSummariesCode ctx [] s initSt lcode)
+    let next := inferSummariesCode ctx [] s initSt lcode
+    if next == s then s else stabilizeSummaries r ctx initSt lcode next
 
 def altsContainTag (tag : Nat) : LCaseAlts → Bool
   | .nil => false

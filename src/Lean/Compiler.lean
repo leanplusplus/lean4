@@ -12,6 +12,8 @@ public import Lean.Compiler.ClosedTermCache
 public import Lean.Compiler.ExternAttr
 public import Lean.Compiler.ImplementedByAttr
 public import Lean.Compiler.NeverExtractAttr
+public import Lean.Compiler.ZeroAllocAttr
+public import Lean.Compiler.ValueTypeAttr
 public import Lean.Compiler.IR
 public import Lean.Compiler.CSimpAttr
 public import Lean.Compiler.FFI

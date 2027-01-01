@@ -37,6 +37,8 @@ public import Lean.Compiler.LCNF.SimpleGroundExpr
 public import Lean.Compiler.LCNF.Uniqueness.Instrument
 public import Lean.Compiler.LCNF.Secret.Check
 public import Lean.Compiler.LCNF.EffectThen
+import Lean.Compiler.InitAttr
+import Lean.Compiler.ClosedTermCache
 
 public section
 
@@ -88,7 +90,19 @@ def saveImpure : Pass where
   run decls := decls.mapM fun decl => do
     let decl ← normalizeFVarIds decl
     decl.saveImpure
-    modifyEnv fun env => recordFinalImpureDecl env decl.name
+    modifyEnv fun env =>
+      let env := markRuntimeInitScannedMod (recordFinalImpureDecl env decl.name)
+      let needsInit :=
+        isIOUnitInitFn env decl.name ||
+        isIOUnitBuiltinInitFn env decl.name ||
+        hasInitAttr env decl.name ||
+        (getBuiltinInitFnNameFor? env decl.name).isSome ||
+        (getInitFnNameFor? env decl.name).isSome ||
+        (decl.params.isEmpty &&
+          !(decl.value matches .extern ..) &&
+          !isClosedTermName env decl.name &&
+          !isSimpleGroundDecl env decl.name)
+      if needsInit then markLocalRuntimeInitMod env else env
     if Uniqueness.elideExclusiveRequested (← getOptions) then
       modifyEnv (Uniqueness.markElideExclusive · decl.name)
     return decl

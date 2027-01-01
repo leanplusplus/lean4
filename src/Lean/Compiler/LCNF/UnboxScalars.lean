@@ -17,6 +17,7 @@ import Lean.Compiler.LCNF.Secret.Basic
 import Lean.Compiler.LCNF.Secret.Contract
 import Lean.Compiler.InitAttr
 import Lean.Compiler.ClosedTermCache
+public import Lean.Compiler.ValueTypeAttr
 
 /-!
 Automatic unboxed return optimization for functions returning small scalar `Prod`/structures
@@ -164,6 +165,10 @@ inductive UnboxReturnShape where
   | scalarCtor (cidx : Nat) (numUsize : Nat) (ssize : Nat) (fields : Array ScalarFieldSlot)
   /-- A single-constructor object-field struct (e.g. `Prod.mk`) whose fields are all unboxable. -/
   | objCtor (cidx : Nat) (fields : Array UnboxReturnShape)
+  /-- A single-constructor struct mixing unboxable object fields and scalar/usize fields
+      (e.g. `structure EthHdr where dst : Mac48; src : Mac48; ethType : UInt16`). -/
+  | mixedCtor (cidx : Nat) (objFields : Array UnboxReturnShape) (numUsize : Nat) (ssize : Nat)
+      (scalarFields : Array ScalarFieldSlot)
   /-- `Option α` where `α` is an `UnboxReturnShape`: 1 `uint8` tag leaf (`0 = none`, `1 = some`)
       followed by `inner.flatten` payload leaves. -/
   | optionShape (inner : UnboxReturnShape)
@@ -176,6 +181,8 @@ partial def flatten : UnboxReturnShape → Array UnboxScalarTy
   | .boxedScalar ty => #[ty]
   | .scalarCtor _ _ _ fields => fields.map (·.ty)
   | .objCtor _ fields => fields.foldl (init := #[]) fun acc f => acc ++ f.flatten
+  | .mixedCtor _ objFields _ _ sFields =>
+    objFields.foldl (init := #[]) (fun acc f => acc ++ f.flatten) ++ sFields.map (·.ty)
   | .optionShape inner => #[.uint8] ++ inner.flatten
 
 partial def leafCount : UnboxReturnShape → Nat
@@ -183,6 +190,8 @@ partial def leafCount : UnboxReturnShape → Nat
   | .boxedScalar _ => 1
   | .scalarCtor _ _ _ fields => fields.size
   | .objCtor _ fields => fields.foldl (init := 0) fun acc f => acc + f.leafCount
+  | .mixedCtor _ objFields _ _ sFields =>
+    objFields.foldl (init := 0) (fun acc f => acc + f.leafCount) + sFields.size
   | .optionShape inner => 1 + inner.leafCount
 
 /-- Canonical freestanding-C99 struct type name shared across translation units. -/
@@ -206,7 +215,7 @@ def subShape? (shape : UnboxReturnShape) (path : Array Nat) : Option UnboxReturn
   let mut cur := shape
   for idx in path do
     match cur with
-    | .objCtor _ fields =>
+    | .objCtor _ fields | .mixedCtor _ fields _ _ _ =>
       let some nxt := fields[idx]? | return none
       cur := nxt
     | .optionShape inner =>
@@ -220,7 +229,7 @@ def leafBaseIndex? (shape : UnboxReturnShape) (path : Array Nat) : Option Nat :=
   let mut base : Nat := 0
   for idx in path do
     match cur with
-    | .objCtor _ fields =>
+    | .objCtor _ fields | .mixedCtor _ fields _ _ _ =>
       if idx >= fields.size then return none
       for j in 0...idx do
         base := base + fields[j]!.leafCount
@@ -245,6 +254,28 @@ def setUnboxReturnShape (env : Environment) (declName : Name) (shape : UnboxRetu
 
 def getUnboxReturnShape? (env : Environment) (declName : Name) : Option UnboxReturnShape :=
   unboxReturnExt.find? env declName
+
+/-- Combined unboxed calling convention for `___unbox` entrypoints supporting both
+    unboxed return shapes and by-value `@[value_type]` parameters. -/
+structure UnboxSig where
+  /-- Unboxed return struct shape, or `none` if return uses the standard C type. -/
+  retShape? : Option UnboxReturnShape := none
+  /-- Per-parameter unboxed `@[value_type]` shape (aligned with `decl.params`). -/
+  paramShapes : Array (Option UnboxReturnShape) := #[]
+  deriving Inhabited, BEq, Repr
+
+def UnboxSig.hasUnboxParams (sig : UnboxSig) : Bool :=
+  sig.paramShapes.any (·.isSome)
+
+/-- Persistent cross-module map from declaration name to its full `UnboxSig`. -/
+builtin_initialize unboxSigExt : MapDeclarationExtension UnboxSig ←
+  mkMapDeclarationExtension (asyncMode := .sync)
+
+def setUnboxSig (env : Environment) (declName : Name) (sig : UnboxSig) : Environment :=
+  unboxSigExt.insert env declName sig
+
+def getUnboxSig? (env : Environment) (declName : Name) : Option UnboxSig :=
+  unboxSigExt.find? env declName
 
 /-- A single chunk populating one or more contiguous leaves of an unboxed return struct. -/
 inductive UnboxLeafExpr where
@@ -319,6 +350,8 @@ partial def monoTypeToUnboxShape? (monoTy : Expr) (depth : Nat := 0) :
   let fn := ty.getAppFn.consumeMData
   let args := ty.getAppArgs
   let .const declName _ := fn | return none
+  -- Never unpack `@[secret]` types (or composites containing them) into plain C structs.
+  if Secret.isSecretType (← getEnv) declName then return none
   -- Unwrap trivial impure structures (e.g. `ST.Out IO.RealWorld α`, `Subtype`, single-field structs).
   if let some info ← hasTrivialImpureStructure? declName then
     if args.size < info.numParams then return none
@@ -391,8 +424,36 @@ partial def monoTypeToUnboxShape? (monoTy : Expr) (depth : Nat := 0) :
     if res.leafCount == 0 || res.leafCount > maxUnboxFields then return none
     return some res
   else
-    -- Mixed object + scalar fields in one ctor: not handled here.
-    return none
+    -- Mixed object + scalar/usize fields in one single-ctor struct (e.g. `EthHdr`).
+    if args.size < iv.numParams then return none
+    let ctorType ← getOtherDeclBaseType ctorName []
+    let paramTypes := getParamTypes (← instantiateForall ctorType args[*...iv.numParams])
+    let mut objShapes : Array (Option UnboxReturnShape) := Array.replicate ci.size none
+    let mut slots : Array ScalarFieldSlot := #[]
+    for h : fIdx in 0...layout.fieldInfo.size do
+      match layout.fieldInfo[fIdx] with
+      | .object objIdx _ =>
+        let some fBaseTy := paramTypes[fIdx]? | return none
+        let fMonoTy ← toMonoType fBaseTy
+        let some sub ← monoTypeToUnboxShape? fMonoTy (depth + 1) | return none
+        if objIdx < objShapes.size then
+          objShapes := objShapes.set! objIdx (some sub)
+        else
+          return none
+      | .usize i =>
+        slots := slots.push { isUsize := true, wordIdx := i, byteOffset := 0, ty := .usize }
+      | .scalar _ offset styExpr =>
+        let some sty := UnboxScalarTy.ofImpureType? styExpr | return none
+        slots := slots.push { isUsize := false, wordIdx := ci.size + ci.usize, byteOffset := offset, ty := sty }
+      | .erased | .void => pure ()
+      | .spilled .. => return none
+    let mut children : Array UnboxReturnShape := #[]
+    for s? in objShapes do
+      let some s := s? | return none
+      children := children.push s
+    let res := UnboxReturnShape.mixedCtor ci.cidx children ci.usize ci.ssize slots
+    if res.leafCount == 0 || res.leafCount > maxUnboxFields then return none
+    return some res
 
 private def decodeUInt16LE (bs : Array UInt8) (off : Nat) : UInt64 :=
   let b0 := (bs.getD off 0).toUInt64
@@ -463,7 +524,7 @@ where
             if bytes.size >= 1 then some (acc.push (.lit (bytes.getD 0 0).toUInt64 ty)) else none
         | _ => none
       | .rawReference _ => none
-    | .scalarCtor .. | .objCtor .. =>
+    | .scalarCtor .. | .objCtor .. | .mixedCtor .. =>
       match a with
       | .reference n =>
         match getSimpleGroundExprWithResolvedRefs env n with
@@ -637,6 +698,14 @@ private structure CallerCheckState where
   optionTags : Std.HashMap FVarId Nat := {}
   ctorCons : FVarIdSet := {}
 
+private def findScalarSlotIdx? (slots : Array ScalarFieldSlot) (isUsize : Bool) (wIdx bOff : Nat)
+    (ty : UnboxScalarTy) : Option Nat := Id.run do
+  for h : i in 0...slots.size do
+    let s := slots[i]
+    if s.isUsize == isUsize && s.wordIdx == wIdx && s.byteOffset == bOff && s.ty == ty then
+      return some i
+  return none
+
 /-- Analyze a caller declaration `decl` and return all non-escaping calls to `___unbox` callees
     whose return values can be lowered to direct C struct locals with zero heap allocation.
     When `allowCtorForwarding` is `true`, virtual subtrees may be passed to `.ctor` allocations
@@ -694,14 +763,6 @@ where
 
   argClean (virt : Std.HashMap FVarId (Array Nat)) (a : Arg .impure) : Bool :=
     match a with | .fvar x => !virt.contains x | .erased => true
-
-  findScalarSlotIdx? (slots : Array ScalarFieldSlot) (isUsize : Bool) (wIdx bOff : Nat)
-      (ty : UnboxScalarTy) : Option Nat := Id.run do
-    for h : i in 0...slots.size do
-      let s := slots[i]
-      if s.isUsize == isUsize && s.wordIdx == wIdx && s.byteOffset == bOff && s.ty == ty then
-        return some i
-    return none
 
   checkCode (callId : FVarId) (shape : UnboxReturnShape) (allowCtorFwd : Bool) (c : Code .impure)
       (st : CallerCheckState) : Bool × CallerCheckState :=
@@ -1062,30 +1123,437 @@ where
             let (_, _, _, valFv, _) := matching[0]!
             leaves := leaves.push (.fvar valFv)
           return (leaves, accElidL.push v, accElidSW.push v, true)
+        | .mixedCtor cidx childShapes numUsize ssize slots =>
+          if info.cidx != cidx || info.size != childShapes.size || info.usize != numUsize || info.ssize != ssize then
+            none
+          if args.size != childShapes.size then none
+          if !canElide then
+            return (accLeaves.push (.unpackObj v sub), accElidL, accElidSW, accDirect)
+          let writes := scan.scalarWrites.getD v #[]
+          if writes.size != slots.size then none
+          let mut leaves := accLeaves
+          let mut elidL := accElidL.push v
+          let mut elidSW := accElidSW
+          let mut dir := true
+          for h : i in 0...childShapes.size do
+            match args[i]! with
+            | .fvar ch =>
+              let (l', eL', eSW', d') ← matchSubtree env scan virtSubtreeOwner childShapes[i] ch leaves elidL elidSW dir
+              leaves := l'; elidL := eL'; elidSW := eSW'; dir := d'
+            | .erased =>
+              if childShapes[i] == .unitVal then pure () else none
+          for slot in slots do
+            let matching := writes.filter fun (isU, wIdx, bOff, _, ty) =>
+              isU == slot.isUsize && wIdx == slot.wordIdx && bOff == slot.byteOffset && ty == slot.ty
+            if matching.size != 1 then none
+            let (_, _, _, valFv, _) := matching[0]!
+            leaves := leaves.push (.fvar valFv)
+          return (leaves, elidL, elidSW.push v, dir)
         | .boxedScalar _ | .unitVal => none
       | _ => none
 
-/-- Analyze a single impure declaration and register its `UnboxReturnShape` if eligible. -/
+private def monoParamTypesForArity (type : Expr) : Nat → Array Expr
+  | 0 => #[]
+  | n + 1 =>
+    match type with
+    | .forallE _ d b _ => #[d] ++ monoParamTypesForArity b n
+    | _ => #[]
+
+/-- Infer `UnboxReturnShape` for each parameter whose mono type is marked `@[value_type]`. -/
+def analyzeUnboxParamShapes (env : Environment) (decl : Decl .impure) :
+    CoreM (Array (Option UnboxReturnShape)) := do
+  let paramTys? : Option (Array Expr) ← match ← getMonoDecl? decl.name with
+    | some md =>
+      if md.params.size == decl.params.size then
+        pure (some (md.params.map (·.type)))
+      else
+        pure (some (monoParamTypesForArity md.type decl.params.size))
+    | none =>
+      pure ((monoTypeExt.find? env decl.name).map fun t => monoParamTypesForArity t decl.params.size)
+  let some paramTys := paramTys? | return Array.replicate decl.params.size none
+  let mut out : Array (Option UnboxReturnShape) := Array.emptyWithCapacity decl.params.size
+  for h : i in 0...decl.params.size do
+    let p := decl.params[i]
+    if !p.type.isObj then
+      out := out.push none
+    else
+      let some pTy := paramTys[i]? | out := out.push none; continue
+      let pTy := pTy.consumeMData
+      let .const tyName _ := pTy.getAppFn.consumeMData | out := out.push none; continue
+      if isValueType env tyName then
+        let shape? ← monoTypeToUnboxShape? pTy 0
+        out := out.push shape?
+      else
+        out := out.push none
+  return out
+
+/-- Scalarization plan for `@[value_type]` parameters, local constructors, and `jp` loop params. -/
+structure ValueTypeLowering where
+  /-- Local C struct declarations `(structName, cVarName)` to emit at function entry. -/
+  locals : Array (String × String) := #[]
+  /-- Virtual `FVarId`s whose definitions and RC ops are elided. -/
+  virtVars : FVarIdSet := {}
+  /-- Scalar field reads (`sproj`/`uproj`/`unbox`) mapped to `(cVar, leafIdx)`. -/
+  leafReads : Std.HashMap FVarId ((Sum FVarId String) × Nat) := {}
+  /-- Local `ctor` initializations mapped to `(cVarName, shape, leafExprs)`. -/
+  ctorInits : Std.HashMap FVarId (String × UnboxReturnShape × Array UnboxLeafExpr) := {}
+  /-- `sset`/`uset` targets elided because the owning `scalarCtor` is scalarized. -/
+  elidedScalarWrites : FVarIdSet := {}
+  /-- Virtual `FVarId`s mapped to `(cVar, shape, baseLeafIdx, isRoot)` for direct by-value passing. -/
+  structRefs : Std.HashMap FVarId ((Sum FVarId String) × UnboxReturnShape × Nat × Bool) := {}
+  /-- `jp` parameters lowered to `shape.structName` by value. -/
+  jpParamShapes : Std.HashMap FVarId UnboxReturnShape := {}
+  /-- Unique `UnboxReturnShape`s whose C typedefs must be emitted. -/
+  usedShapes : Array UnboxReturnShape := #[]
+  deriving Inhabited
+
+/-- Returns `true` if `code` contains any call to `target`. -/
+private partial def codeCallsDecl (target : Name) (c : Code .impure) : Bool :=
+  match c with
+  | .let ld k =>
+    let hit := match ld.value with
+      | .fap fn _ | .pap fn _ => fn == target
+      | _ => false
+    hit || codeCallsDecl target k
+  | .jp jd k => codeCallsDecl target jd.value || codeCallsDecl target k
+  | .cases cs => cs.alts.any fun alt => codeCallsDecl target alt.getCode
+  | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. | .setTag (k := k) ..
+  | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. => codeCallsDecl target k
+  | .jmp .. | .return .. | .unreach .. => false
+
+/-- Infer a pure `scalarCtor` `UnboxReturnShape` from an impure `CtorInfo` + `scalarWrites`. -/
+private def inferLocalScalarShape? (info : CtorInfo)
+    (writes : Array (Bool × Nat × Nat × FVarId × UnboxScalarTy)) :
+    Option (UnboxReturnShape × Array UnboxLeafExpr) :=
+  if info.size != 0 || (info.usize == 0 && info.ssize == 0) then none
+  else if writes.isEmpty || writes.size > maxUnboxFields then none
+  else
+    let sorted := writes.qsort fun (isU1, w1, b1, _, _) (isU2, w2, b2, _, _) =>
+      if isU1 != isU2 then isU1
+      else if w1 != w2 then w1 < w2
+      else b1 < b2
+    let slots := sorted.map fun (isU, wIdx, bOff, _, ty) =>
+      ({ isUsize := isU, wordIdx := wIdx, byteOffset := bOff, ty } : ScalarFieldSlot)
+    let leaves := sorted.map fun (_, _, _, fv, _) => UnboxLeafExpr.fvar fv
+    some (.scalarCtor info.cidx info.usize info.ssize slots, leaves)
+
+/--
+Analyze `@[value_type]` parameters and non-escaping local pure-scalar constructors
+(and matching `jp` loop params) in `decl` so they lower to plain C99 value structs with
+zero `lean_object` header or RC.
+-/
+partial def analyzeValueTypeLowering (env : Environment) (decl : Decl .impure)
+    (paramShapes : Array (Option UnboxReturnShape) := #[])
+    (skipIds : FVarIdSet := {}) : ValueTypeLowering := Id.run do
+  if isBoxedName decl.name then return {}
+  let .code code := decl.value | return {}
+  let scan := scanCalleeCode decl.name {} code
+  -- Map each scalarized `FVarId` to `(cVar, fullShape, path, baseLeafIdx)`.
+  let mut virtMap : Std.HashMap FVarId ((Sum FVarId String) × UnboxReturnShape × Array Nat × Nat) := {}
+  let mut usedShapes : Array UnboxReturnShape := #[]
+  let mut locals : Array (String × String) := #[]
+  let mut ctorInits : Std.HashMap FVarId (String × UnboxReturnShape × Array UnboxLeafExpr) := {}
+  let mut elidedScalarWrites : FVarIdSet := {}
+  let mut jpParamShapes : Std.HashMap FVarId UnboxReturnShape := {}
+  let addShape (arr : Array UnboxReturnShape) (sh : UnboxReturnShape) : Array UnboxReturnShape :=
+    if arr.any (fun s => s.structName == sh.structName) then arr else arr.push sh
+  -- Helper: check if every use of a root value-type variable `v` (with shape `sh`) is non-escaping.
+  let rec usesNonEscaping (sh : UnboxReturnShape) (c : Code .impure)
+      (virt : Std.HashMap FVarId (Array Nat))
+      (allowedJpParams : FVarIdSet := {})
+      (allowedReturn : Bool := false)
+      (allowScalarWrites : Bool := false) : Bool :=
+    match c with
+    | .let ld k =>
+      let (ok, virt') := match ld.value with
+        | .oproj i x =>
+          match virt[x]? with
+          | some π =>
+            match sh.subShape? π with
+            | some (.objCtor _ fs) | some (.mixedCtor _ fs _ _ _) =>
+              if i < fs.size then (true, virt.insert ld.fvarId (π.push i)) else (false, virt)
+            | _ => (false, virt)
+          | none => (true, virt)
+        | .sproj _ _ x | .uproj _ x | .unbox x => (true, virt)
+        | .fap fn args =>
+          let usig? := getUnboxSig? env fn
+          let ok := Id.run do
+            for h : j in 0...args.size do
+              if let .fvar y := args[j] then
+                if let some π := virt[y]? then
+                  match usig?.bind (fun s => s.paramShapes[j]?.join), sh.subShape? π with
+                  | some pSh, some ySh =>
+                    if pSh != ySh then return false
+                  | _, _ => return false
+            return true
+          (ok, virt)
+        | .ctor _ args =>
+          let hasV := args.any fun a => match a with | .fvar y => virt.contains y | .erased => false
+          (!hasV, virt)
+        | .reset _ x | .box _ x | .isShared x => (!virt.contains x, virt)
+        | .pap _ args =>
+          let hasV := args.any fun a => match a with | .fvar y => virt.contains y | .erased => false
+          (!hasV, virt)
+        | .fvar f args | .reuse f _ _ args =>
+          (!virt.contains f && !args.any (fun a => match a with | .fvar y => virt.contains y | .erased => false), virt)
+        | .lit _ | .erased => (true, virt)
+      if !ok then false else usesNonEscaping sh k virt' allowedJpParams allowedReturn allowScalarWrites
+    | .jp jd k =>
+      usesNonEscaping sh k virt allowedJpParams allowedReturn allowScalarWrites &&
+      usesNonEscaping sh jd.value virt allowedJpParams allowedReturn allowScalarWrites
+    | .jmp j args =>
+      match scan.jps[j]? with
+      | none => !args.any fun a => match a with | .fvar y => virt.contains y | .erased => false
+      | some jd => Id.run do
+        for h : i in 0...args.size do
+          if let .fvar y := args[i] then
+            if let some π := virt[y]? then
+              match jd.params[i]? with
+              | some jp =>
+                if !allowedJpParams.contains jp.fvarId || sh.subShape? π != some sh then
+                  return false
+              | none => return false
+        return true
+    | .cases cs =>
+      !virt.contains cs.discr && cs.alts.all fun alt => usesNonEscaping sh alt.getCode virt allowedJpParams allowedReturn allowScalarWrites
+    | .oset x _ y k =>
+      !virt.contains x && (match y with | .fvar yf => !virt.contains yf | .erased => true) &&
+      usesNonEscaping sh k virt allowedJpParams allowedReturn allowScalarWrites
+    | .uset x _ y k | .sset x _ _ y _ k =>
+      if allowScalarWrites && virt.contains x && !virt.contains y then
+        usesNonEscaping sh k virt allowedJpParams allowedReturn allowScalarWrites
+      else
+        !virt.contains x && !virt.contains y && usesNonEscaping sh k virt allowedJpParams allowedReturn allowScalarWrites
+    | .setTag x _ k => !virt.contains x && usesNonEscaping sh k virt allowedJpParams allowedReturn allowScalarWrites
+    | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => usesNonEscaping sh k virt allowedJpParams allowedReturn allowScalarWrites
+    | .return r => allowedReturn || !virt.contains r
+    | .unreach _ => true
+  -- 1. Seed `@[value_type]` parameters (only when emitting `<fn>___unbox`).
+  for h : i in 0...decl.params.size do
+    if let some (some sh) := paramShapes[i]? then
+      let p := decl.params[i]
+      if !skipIds.contains p.fvarId then
+        if usesNonEscaping sh code (({} : Std.HashMap FVarId (Array Nat)).insert p.fvarId #[]) (allowScalarWrites := false) then
+          virtMap := virtMap.insert p.fvarId (.inl p.fvarId, sh, #[], 0)
+          usedShapes := addShape usedShapes sh
+  -- 2. Scalar-struct local ctors passed directly to `___unbox` param slots (no `lean_alloc_ctor`).
+  let mut vtCounter : Nat := 0
+  let unboxArgVars : FVarIdSet := Id.run do
+    let rec go (c : Code .impure) (acc : FVarIdSet) : FVarIdSet :=
+      match c with
+      | .let ld k =>
+        let acc := match ld.value with
+          | .fap fn args =>
+            match getUnboxSig? env fn with
+            | some usig => Id.run do
+              let mut a := acc
+              for h : j in 0...args.size do
+                if (usig.paramShapes[j]?.join).isSome then
+                  if let .fvar y := args[j] then
+                    a := a.insert y
+              return a
+            | none => acc
+          | _ => acc
+        go k acc
+      | .jp jd k => go k (go jd.value acc)
+      | .cases cs => cs.alts.foldl (init := acc) fun a alt => go alt.getCode a
+      | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. | .setTag (k := k) ..
+      | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. => go k acc
+      | .jmp .. | .return .. | .unreach .. => acc
+    return go code {}
+  -- Only scalarize local `scalarCtor`s that match an `___unbox` parameter slot expecting the exact shape.
+  let scalarCtorShapes : Std.HashMap FVarId (UnboxReturnShape × Array UnboxLeafExpr) := Id.run do
+    let mut m := {}
+    for (fv, defVal) in scan.defs do
+      if skipIds.contains fv || virtMap.contains fv then continue
+      if !unboxArgVars.contains fv then continue
+      if let .ctor info #[] := defVal then
+        if let some (sh, leaves) := inferLocalScalarShape? info (scan.scalarWrites.getD fv #[]) then
+          m := m.insert fv (sh, leaves)
+    return m
+  for (fv, (sh, leaves)) in scalarCtorShapes do
+    if usesNonEscaping sh code (({} : Std.HashMap FVarId (Array Nat)).insert fv #[]) (allowScalarWrites := true) then
+      let cName := s!"_vt_{vtCounter}"
+      vtCounter := vtCounter + 1
+      locals := locals.push (sh.structName, cName)
+      usedShapes := addShape usedShapes sh
+      ctorInits := ctorInits.insert fv (cName, sh, leaves)
+      elidedScalarWrites := elidedScalarWrites.insert fv
+      virtMap := virtMap.insert fv (.inr cName, sh, #[], 0)
+  -- 3. Propagate leaf reads & nested `oproj` for all scalarized value-type variables.
+  let rec propReads (c : Code .impure)
+      (vm : Std.HashMap FVarId ((Sum FVarId String) × UnboxReturnShape × Array Nat × Nat))
+      (lr : Std.HashMap FVarId ((Sum FVarId String) × Nat)) :
+      Std.HashMap FVarId ((Sum FVarId String) × UnboxReturnShape × Array Nat × Nat) ×
+      Std.HashMap FVarId ((Sum FVarId String) × Nat) :=
+    match c with
+    | .let ld k =>
+      let (vm', lr') := match ld.value with
+        | .oproj i x =>
+          match vm[x]? with
+          | some (cVar, rootSh, π, _) =>
+            let π' := π.push i
+            match rootSh.subShape? π', rootSh.leafBaseIndex? π' with
+            | some _, some bIdx => (vm.insert ld.fvarId (cVar, rootSh, π', bIdx), lr)
+            | _, _ => (vm, lr)
+          | none => (vm, lr)
+        | .unbox x =>
+          match vm[x]? with
+          | some (cVar, rootSh, π, bIdx) =>
+            match rootSh.subShape? π with
+            | some (.boxedScalar _) => (vm, lr.insert ld.fvarId (cVar, bIdx))
+            | _ => (vm, lr)
+          | none => (vm, lr)
+        | .sproj n off x =>
+          match vm[x]? with
+          | some (cVar, rootSh, π, bIdx) =>
+            match rootSh.subShape? π, UnboxScalarTy.ofImpureType? ld.type with
+            | some (.scalarCtor _ _ _ slots), some sty =>
+              match findScalarSlotIdx? slots false n off sty with
+              | some j => (vm, lr.insert ld.fvarId (cVar, bIdx + j))
+              | none => (vm, lr)
+            | some (.mixedCtor _ objFields _ _ slots), some sty =>
+              match findScalarSlotIdx? slots false n off sty with
+              | some j =>
+                let objLeafTotal := objFields.foldl (init := 0) fun a f => a + f.leafCount
+                (vm, lr.insert ld.fvarId (cVar, bIdx + objLeafTotal + j))
+              | none => (vm, lr)
+            | _, _ => (vm, lr)
+          | none => (vm, lr)
+        | .uproj i x =>
+          match vm[x]? with
+          | some (cVar, rootSh, π, bIdx) =>
+            match rootSh.subShape? π with
+            | some (.scalarCtor _ _ _ slots) =>
+              match findScalarSlotIdx? slots true i 0 .usize with
+              | some j => (vm, lr.insert ld.fvarId (cVar, bIdx + j))
+              | none => (vm, lr)
+            | some (.mixedCtor _ objFields _ _ slots) =>
+              match findScalarSlotIdx? slots true i 0 .usize with
+              | some j =>
+                let objLeafTotal := objFields.foldl (init := 0) fun a f => a + f.leafCount
+                (vm, lr.insert ld.fvarId (cVar, bIdx + objLeafTotal + j))
+              | none => (vm, lr)
+            | _ => (vm, lr)
+          | none => (vm, lr)
+        | _ => (vm, lr)
+      propReads k vm' lr'
+    | .jp jd k =>
+      let (vm1, lr1) := propReads jd.value vm lr
+      propReads k vm1 lr1
+    | .cases cs => cs.alts.foldl (init := (vm, lr)) fun (vma, lra) alt => propReads alt.getCode vma lra
+    | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. | .setTag (k := k) ..
+    | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. => propReads k vm lr
+    | .jmp .. | .return .. | .unreach .. => (vm, lr)
+  let (vmAfter, lrAfter) := propReads code virtMap {}
+  let virtVars := vmAfter.fold (init := ({} : FVarIdSet)) fun s fv _ => s.insert fv
+  let structRefs := vmAfter.fold (init := ({} : Std.HashMap FVarId ((Sum FVarId String) × UnboxReturnShape × Nat × Bool))) fun m fv (cv, rsh, π, bIdx) =>
+    match rsh.subShape? π with
+    | some sub => m.insert fv (cv, sub, bIdx, π.isEmpty)
+    | none => m
+  return {
+    locals
+    virtVars
+    leafReads := lrAfter
+    ctorInits
+    elidedScalarWrites
+    structRefs
+    jpParamShapes
+    usedShapes
+  }
+
+/-- Returns `true` if `e` (unfolding type aliases/abbrevs and inductive fields) mentions any
+    `@[secret]` type — catches single-field `@[secret]` structures that erase to `UInt64` in mono IR. -/
+partial def exprMentionsSecretType (env : Environment) (e : Expr)
+    (visited : NameSet := {}) (depth : Nat := 0) : Bool :=
+  if depth > 8 then false
+  else match e.consumeMData with
+  | .const n _ =>
+    if Secret.isSecretType env n then true
+    else if visited.contains n then false
+    else
+      let visited := visited.insert n
+      match env.find? n with
+      | some (.defnInfo di) =>
+        if di.hints.isAbbrev || di.type.getForallBody.isSort then
+          exprMentionsSecretType env di.value visited (depth + 1)
+        else false
+      | some (.inductInfo iv) =>
+        iv.ctors.any fun ctorName =>
+          match env.find? ctorName with
+          | some (.ctorInfo cv) =>
+            let rec checkFields (k : Nat) (t : Expr) : Bool :=
+              match k, t with
+              | 0, _ => false
+              | k' + 1, .forallE _ d b _ =>
+                exprMentionsSecretType env d visited (depth + 1) || checkFields k' b
+              | _, _ => false
+            let rec skipParams (k : Nat) (t : Expr) : Expr :=
+              match k, t with
+              | 0, _ => t
+              | k' + 1, .forallE _ _ b _ => skipParams k' b
+              | _, _ => t
+            checkFields cv.numFields (skipParams cv.numParams cv.type)
+          | _ => false
+      | _ => false
+  | .app f a =>
+    exprMentionsSecretType env f visited depth || exprMentionsSecretType env a visited depth
+  | .forallE _ d b _ | .lam _ d b _ =>
+    exprMentionsSecretType env d visited depth || exprMentionsSecretType env b visited depth
+  | .letE _ t v b _ =>
+    exprMentionsSecretType env t visited depth ||
+    exprMentionsSecretType env v visited depth ||
+    exprMentionsSecretType env b visited depth
+  | .proj _ _ s => exprMentionsSecretType env s visited depth
+  | _ => false
+
+/-- Analyze a single impure declaration and register its `UnboxReturnShape` and `UnboxSig` if eligible. -/
 def analyzeDecl (decl : Decl .impure) : CompilerM Unit := do
   let opts ← getOptions
   if !compiler.unboxScalars.get opts then return ()
   let env ← getEnv
-  if decl.params.isEmpty || !decl.type.isObj then return ()
+  if decl.params.isEmpty then return ()
   if decl.name == `main || isBoxedName decl.name then return ()
   if hasInitAttr env decl.name || isSimpleGroundDecl env decl.name || isClosedTermName env decl.name then
     return ()
-  if Secret.isEffectiveSecretFn env decl.name || (Secret.getSecretScrubBytes? env decl.name).isSome then
+  if Secret.isEffectiveSecretFn env decl.name || Secret.isSecretFnOrHelper env decl.name ||
+     (`CT).isPrefixOf decl.name || (Secret.getSecretScrubBytes? env decl.name).isSome then
     return ()
-  let .code _ := decl.value | return ()
+  let .code code := decl.value | return ()
+  -- Never unpack declarations whose base signature mentions any `@[secret]` type (including single-field).
+  let baseTyMentionsSecret :=
+    match env.find? decl.name with
+    | some ci => exprMentionsSecretType env ci.type
+    | none => false
+  if baseTyMentionsSecret then return ()
   -- Skip declarations already owned by `StackAlloc.analyzeLoopAcc` (`___sroa`) so `EmitC` never conflicts.
   if (← StackAlloc.analyzeLoopAcc decl).isSome then return ()
-  let monoRetTy? : Option Expr ← match ← getMonoDecl? decl.name with
-    | some md => pure (some (monoResultForArity md.type md.params.size))
-    | none    => pure ((monoTypeExt.find? env decl.name).map fun t => monoResultForArity t decl.params.size)
-  let some monoRetTy := monoRetTy? | return ()
-  let some shape ← monoTypeToUnboxShape? monoRetTy | return ()
-  if (buildCalleePlan env decl shape).isSome then
-    modifyEnv (setUnboxReturnShape · decl.name shape)
+  let paramShapes : Array (Option UnboxReturnShape) ←
+    if codeCallsDecl decl.name code then
+      pure (Array.replicate decl.params.size none)
+    else
+      let rawParamShapes ← analyzeUnboxParamShapes env decl
+      if rawParamShapes.any (·.isSome) then
+        let vt := analyzeValueTypeLowering env decl rawParamShapes
+        pure <| rawParamShapes.mapIdx fun i sh? =>
+          match sh? with
+          | some sh =>
+            if vt.structRefs.contains decl.params[i]!.fvarId then some sh else none
+          | none => none
+      else
+        pure rawParamShapes
+  let mut retShape? : Option UnboxReturnShape := none
+  if decl.type.isObj then
+    let monoRetTy? : Option Expr ← match ← getMonoDecl? decl.name with
+      | some md => pure (some (monoResultForArity md.type md.params.size))
+      | none    => pure ((monoTypeExt.find? env decl.name).map fun t => monoResultForArity t decl.params.size)
+    if let some monoRetTy := monoRetTy? then
+      if let some shape ← monoTypeToUnboxShape? monoRetTy then
+        if (buildCalleePlan env decl shape).isSome then
+          modifyEnv (setUnboxReturnShape · decl.name shape)
+          retShape? := some shape
+  if retShape?.isSome || paramShapes.any (·.isSome) then
+    modifyEnv (setUnboxSig · decl.name { retShape?, paramShapes })
 
 end UnboxScalars
 
