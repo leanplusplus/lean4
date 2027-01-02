@@ -30,3 +30,9 @@ def freestandingProbe (addr : UInt64) (len : UInt32) : BaseIO UInt32 := do
   for pat in forbidden do
     if cCode.contains pat then
       throwError s!"unexpected freestanding glue reference `{pat}` in generated C"
+  -- Core packages (`Init`, `Std`, `Lean`, `Lake`) must NOT elide direct imports so `libleanshared`
+  -- archive linking and `runInitAttrs` retain every core module initializer in stage2+.
+  let coreCode ← emitCForDecls `Init.CoreInitTest allDecls
+  for required in ["initialize_Init_System_Volatile", "initialize_Init_Data_MutByteSlice"] do
+    if !coreCode.contains required then
+      throwError s!"core package emitted C unexpectedly elided `{required}`"

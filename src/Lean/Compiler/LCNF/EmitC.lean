@@ -4936,35 +4936,9 @@ def isKnownHeaderOnlyStdModule (modName : Name) : Bool :=
   modName == `Init.Data.DmaBuf ||
   modName == `Init.Data.ByteSpan
 
-/--
-Returns `true` if imported module `modIdx` may have local runtime initialization work.
-Modules not scanned by this compiler version are treated conservatively as needing init unless
-they are known pure header-only stdlib modules (`Volatile`, `MutByteSlice`, `DmaBuf`, `ByteSpan`).
--/
-def modHasLocalRuntimeInit (env : Environment) (modIdx : ModuleIdx) : Bool := Id.run do
-  let modName := env.header.moduleNames[modIdx]!
-  if isKnownHeaderOnlyStdModule modName then
-    return false
-  if !modRuntimeInitScanned env modIdx then
-    return true
-  if modMarkedLocalRuntimeInit env modIdx then
-    return true
-  let some mdata := env.header.moduleData[modIdx]? | return true
-  if mdata.constNames.any (fun n =>
-      isIOUnitInitFn env n ||
-      isIOUnitBuiltinInitFn env n ||
-      hasInitAttr env n ||
-      (getBuiltinInitFnNameFor? env n).isSome ||
-      (getInitFnNameFor? env n).isSome) then
-    return true
-  for sig in impureSigExt.getModuleEntries env modIdx do
-    if sig.params.isEmpty &&
-       !isExtern env sig.name &&
-       !isExternInline env sig.name &&
-       !isClosedTermName env sig.name &&
-       !isSimpleGroundDecl env sig.name then
-      return true
-  return false
+def isCoreLeanPackage (modName : Name) : Bool :=
+  let root := modName.getRoot
+  root == `Init || root == `Std || root == `Lean || root == `Lake
 
 /-- Mark `modName` and all its transitive imports active for `phases` as already initialized. -/
 partial def markCoveredImports (env : Environment) (phases : IRPhases) (modName : Name) (covered : NameSet) : NameSet :=
@@ -4984,34 +4958,43 @@ partial def markCoveredImports (env : Environment) (phases : IRPhases) (modName 
             acc
 
 /--
-Collect the deduplicated list of imported module initializer calls needed by the current module,
-eliding header-only `@[extern_inline]` modules that have zero local runtime init work whenever
-all of their imports are already transitively initialized by another emitted import (such as `Init`).
+Collect the deduplicated list of imported module initializer calls needed by the current module.
+- Core Lean packages (`Init`, `Std`, `Lean`, `Lake`) MUST emit every phase-active direct import
+  unconditionally so archive linking (`libleanshared`, `libLake_shared`) pulls every module `.c.o`
+  and `runInitAttrs` never observes missing native initializers.
+- Non-core modules emit every non-header-only direct import unconditionally (preserving the same
+  `runInitAttrs` invariant for user libraries/plugins), eliding only known header-only
+  `@[extern_inline]` stdlib modules (`Volatile`, `MutByteSlice`, `DmaBuf`, `ByteSpan`) whenever
+  all of their phase-active imports are already transitively covered by another emitted import.
 -/
 def collectEffectiveInitCalls (env : Environment) (phases : IRPhases) :
     EmitM (Array String) := do
   let activeImports := env.imports.filter fun imp =>
     phases == .all || imp.isMeta == (phases == .comptime)
   let mut emitted : NameSet := {}
-  let mut covered : NameSet := {}
   let mut out : Array String := #[]
-  if phases == .comptime then
+  if phases == .comptime || isCoreLeanPackage (← getModName) then
     for imp in activeImports do
       let some idx := env.getModuleIdx? imp.module
         | throwError "(internal) import without module index"
       if !emitted.contains imp.module then
         emitted := emitted.insert imp.module
         let pkg? := env.getModulePackageByIdx? idx
-        let fn := mkModuleInitializationFunctionName (phases := .runtime) imp.module pkg?
+        let impPhases :=
+          if phases == .all then .all
+          else if imp.isMeta then .runtime
+          else phases
+        let fn := mkModuleInitializationFunctionName (phases := impPhases) imp.module pkg?
         emitLn s!"lean_object* {fn}(uint8_t builtin);"
         out := out.push fn
     return out
-  -- Pass 1: emit direct imports that have local runtime init work.
+  let mut covered : NameSet := {}
+  -- Pass 1: emit all direct imports except known header-only `@[extern_inline]` stdlib modules.
   for imp in activeImports do
     let some idx := env.getModuleIdx? imp.module
       | throwError "(internal) import without module index"
-    if modHasLocalRuntimeInit env idx then
-      if !emitted.contains imp.module && !covered.contains imp.module then
+    if !isKnownHeaderOnlyStdModule imp.module then
+      if !emitted.contains imp.module then
         emitted := emitted.insert imp.module
         covered := markCoveredImports env phases imp.module covered
         let pkg? := env.getModulePackageByIdx? idx
@@ -5020,8 +5003,8 @@ def collectEffectiveInitCalls (env : Environment) (phases : IRPhases) :
           imp.module pkg?
         emitLn s!"lean_object* {fn}(uint8_t builtin);"
         out := out.push fn
-  -- Pass 2: for direct imports with no local runtime init work, only emit them if at least one
-  -- of their own phase-active imports is NOT yet transitively covered.
+  -- Pass 2: for known header-only `@[extern_inline]` stdlib modules, only emit them if at least
+  -- one of their own phase-active imports is NOT yet transitively covered.
   let allImportsCovered (idx : ModuleIdx) : Bool :=
     match env.header.moduleData[idx]? with
     | none => false
