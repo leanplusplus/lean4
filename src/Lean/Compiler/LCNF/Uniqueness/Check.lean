@@ -593,6 +593,7 @@ private def fieldShape (layout? : Option IndLayout) (ctorName : Name) (holder : 
   match layout?.bind fun l => (l.fields? ctorName).map (l, ·) with
   | none => .shared
   | some (l, fields) =>
+    if let some i := l.self? then if i == j then holder else .shared else
     match fields[j]? with
     | some (.param i) => kidAt holder i
     | some (.marked k) => kidAt holder (l.numParams + k)
@@ -609,6 +610,11 @@ private def ctorRule (x : FVarId) (info : ConstructorVal) (args : Array (Arg .pu
   let some layout ← getLayout? info.induct | escapeArgs args; return .shared
   let some fields := layout.fields? info.name | escapeArgs args; return .shared
   if args.size != info.numParams + info.numFields then escapeArgs args; return .shared
+  if let some i := layout.self? then
+    let arg := args[info.numParams + i]!
+    if let .fvar a := arg then
+      if isScalarType (← getType a) then return .bot
+    return ← argShape arg
   let mut kids : Array Shape := (Array.range layout.numKids).map fun i =>
     if layout.opaqueParams[i]?.getD false then .shared else .bot
   for h : j in *...fields.size do
@@ -717,7 +723,8 @@ private def callKnown (x : FVarId) (f : Name) (c : Contract) (args : Array (Arg 
     | .node .cond _ =>
       unless condOk do modifyCur (·.escape sh)
     | .node .hard _ => pure ()
-  let unbound := if c.trusted then .bot else .shared
+  -- A type variable no argument gives a value for has none, unless an argument hides it.
+  let unbound := if c.trusted && !c.hides.contains true then .bot else .shared
   let res ← instantiate c.result bound unbound condOk condFlag sites
   if args.size > 0 && (c.result.mark == .hard || (c.result.mark == .cond && condOk && !condFlag)) then
     if let .node t _ := res then
@@ -857,7 +864,7 @@ partial def callUniqueTaskSpawn (x : FVarId) (f : Name) (args : Array (Arg .pure
             | some pts => bindTVars pts sh #[]
             | none => #[]
           else #[]
-        instantiate calleeC.result bound (if calleeC.trusted then .bot else .shared) argOk false [x]
+        instantiate calleeC.result bound (if calleeC.trusted && !calleeC.hides.contains true then .bot else .shared) argOk false [x]
       else
         pure .shared
     | none => pure .shared

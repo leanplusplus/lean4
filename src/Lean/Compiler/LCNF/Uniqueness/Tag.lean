@@ -10,6 +10,7 @@ public import Lean.Compiler.LCNF.CompilerM
 public import Lean.Compiler.LCNF.Uniqueness.Contract
 import Lean.Compiler.LCNF.InferType
 import Lean.Compiler.LCNF.MonoTypes
+import Lean.Compiler.LCNF.ToImpureType
 import Init.Data.String.Basic
 
 /-!
@@ -122,7 +123,10 @@ private def pushMarkerCore (decl : LetDecl .pure) : CompilerM (Option (Array (Co
   let some ts ← tag.shape? | return none
   -- For each field: the tag its value has to meet, if any.
   let mut fieldTags : Array (Option Tag) := Array.replicate ctor.numFields none
-  if let some info ← hasTrivialStructure? ctor.induct then
+  let self? ← match (← hasTrivialStructure? ctor.induct) with
+    | some info => pure (some info)
+    | none => hasTrivialImpureStructure? ctor.induct
+  if let some info := self? then
     -- The structure is its one relevant field, and so is its shape.
     fieldTags := fieldTags.set! info.fieldIdx (some tag)
   else
