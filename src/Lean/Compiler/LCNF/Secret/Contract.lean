@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Compiler.LCNF.CompilerM
 public import Lean.Compiler.LCNF.Secret.Basic
+import Lean.Compiler.ValueTypeAttr
 import Lean.Attributes
 import Lean.Compiler.BorrowedAnnotation
 import Lean.Compiler.ExternAttr
@@ -220,6 +221,8 @@ builtin_initialize
       | .inductInfo ind =>
         if scrub?.isSome then
           throwError "`@[secret scrub]` can only be applied to function definitions, not type `{.ofConstName declName}`"
+        if isValueType env declName then
+          throwError "cannot mark `@[value_type]` `{.ofConstName declName}` as `@[secret]`: `@[value_type]` types lower to plain C structs without zeroization"
         validateSecretInductive declName ind
         modifyEnv (fun env => registerNonDowngradeableType (secretTypeExt.tag env declName) declName)
       | .opaqueInfo val | .axiomInfo val =>
@@ -228,6 +231,8 @@ builtin_initialize
         else if val.type.getForallBody.isSort then
           if scrub?.isSome then
             throwError "`@[secret scrub]` can only be applied to function definitions, not type `{.ofConstName declName}`"
+          if isValueType env declName then
+            throwError "cannot mark `@[value_type]` `{.ofConstName declName}` as `@[secret]`: `@[value_type]` types lower to plain C structs without zeroization"
           modifyEnv (fun env => registerNonDowngradeableType (secretTypeExt.tag env declName) declName)
         else
           modifyEnv (secretFnExt.tag · declName)

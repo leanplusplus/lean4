@@ -8,6 +8,7 @@ module
 prelude
 public import Init.Data.UInt.Basic
 public import Init.System.IO
+import Init.Omega
 
 @[expose] public section
 
@@ -192,16 +193,9 @@ def setU64BE (s : @& MutByteSlice) (off : UInt32) (v : UInt64) : BaseIO Unit :=
   else
     pure ()
 
-/-- Freestanding tail-recursive byte zeroing loop (no libc `memset`). -/
-partial def zeroLoop (addr : UInt64) (rem : UInt32) : BaseIO Unit := do
-  if rem >= 8 then
-    rawStoreU64LE addr 0
-    zeroLoop (addr + 8) (rem - 8)
-  else if rem > 0 then
-    rawStoreU8 addr 0
-    zeroLoop (addr + 1) (rem - 1)
-  else
-    pure ()
+/-- Freestanding inline byte zeroing loop (no libc `memset`, no external helper symbol). -/
+@[extern c_inline inline "do { uint64_t _za = (#1); uint32_t _zr = (#2); while (_zr >= 8U) { *(uint64_t *)(uintptr_t)_za = 0ULL; _za += 8ULL; _zr -= 8U; } while (_zr > 0U) { *(uint8_t *)(uintptr_t)_za = 0U; _za += 1ULL; _zr -= 1U; } } while (0);" c inline "(__builtin_memset((void *)(uintptr_t)(#1), 0, (size_t)(#2)), lean_box(0))"]
+opaque zeroLoop (addr : UInt64) (rem : UInt32) : BaseIO Unit
 
 /--
 Zeroes `len` bytes starting at byte offset `off`, clamped to the bounds of `s`.
@@ -217,6 +211,135 @@ def zeroRange (s : @& MutByteSlice) (off len : UInt32) : BaseIO Unit :=
     pure ()
 
 end MutByteSlice
+
+/--
+A proof-erased mutable byte slice guaranteed at compile time to have at least `minLen` valid bytes.
+Because `ptr` is the only runtime field, `BoundedMutByteSlice minLen` compiles to a bare
+`uint64_t` in registers with zero heap allocation and zero per-access runtime bounds checks.
+-/
+structure BoundedMutByteSlice (minLen : UInt32) where
+  private mk ::
+  /-- Base physical or virtual address of the byte region. -/
+  ptr : UInt64
+
+end
+
+public section
+
+/-- Upgrades `s` into a `BoundedMutByteSlice minLen` using a single dominating length proof. -/
+@[inline]
+def MutByteSlice.assumeAtLeast (s : @& MutByteSlice) (minLen : UInt32) (_h : minLen ≤ s.len) :
+    BoundedMutByteSlice minLen :=
+  ⟨s.ptr⟩
+
+/-- Checked upgrade from `MutByteSlice` to `Option (BoundedMutByteSlice minLen)`. -/
+@[inline]
+def MutByteSlice.atLeast? (s : @& MutByteSlice) (minLen : UInt32) :
+    Option (BoundedMutByteSlice minLen) :=
+  if _h : minLen ≤ s.len then some ⟨s.ptr⟩ else none
+
+/-- Weakens the proven minimum byte length from `m` to any `n ≤ m`. -/
+@[inline]
+def BoundedMutByteSlice.weaken {m n : UInt32} (b : BoundedMutByteSlice m) (_h : n ≤ m := by first | decide | omega) :
+    BoundedMutByteSlice n :=
+  ⟨b.ptr⟩
+
+end
+
+@[expose] public section
+
+namespace BoundedMutByteSlice
+
+/-- Returns the raw base address of `b`. -/
+@[inline]
+def ptrAddr {minLen : UInt32} (b : BoundedMutByteSlice minLen) : UInt64 :=
+  b.ptr
+
+/-- Unchecked-at-runtime 8-bit load justified by `_h : off.toNat + 1 ≤ minLen.toNat`. -/
+@[inline]
+def getU8 {minLen : UInt32} (b : BoundedMutByteSlice minLen) (off : UInt32)
+    (_h : off.toNat + 1 ≤ minLen.toNat := by first | decide | omega) : BaseIO UInt8 :=
+  MutByteSlice.rawLoadU8 (b.ptr + off.toUInt64)
+
+/-- Unchecked-at-runtime 8-bit store justified by `_h : off.toNat + 1 ≤ minLen.toNat`. -/
+@[inline]
+def setU8 {minLen : UInt32} (b : BoundedMutByteSlice minLen) (off : UInt32) (v : UInt8)
+    (_h : off.toNat + 1 ≤ minLen.toNat := by first | decide | omega) : BaseIO Unit :=
+  MutByteSlice.rawStoreU8 (b.ptr + off.toUInt64) v
+
+/-- Unchecked-at-runtime little-endian `UInt16` load. -/
+@[inline]
+def getU16LE {minLen : UInt32} (b : BoundedMutByteSlice minLen) (off : UInt32)
+    (_h : off.toNat + 2 ≤ minLen.toNat := by first | decide | omega) : BaseIO UInt16 :=
+  MutByteSlice.rawLoadU16LE (b.ptr + off.toUInt64)
+
+/-- Unchecked-at-runtime little-endian `UInt16` store. -/
+@[inline]
+def setU16LE {minLen : UInt32} (b : BoundedMutByteSlice minLen) (off : UInt32) (v : UInt16)
+    (_h : off.toNat + 2 ≤ minLen.toNat := by first | decide | omega) : BaseIO Unit :=
+  MutByteSlice.rawStoreU16LE (b.ptr + off.toUInt64) v
+
+/-- Unchecked-at-runtime little-endian `UInt32` load. -/
+@[inline]
+def getU32LE {minLen : UInt32} (b : BoundedMutByteSlice minLen) (off : UInt32)
+    (_h : off.toNat + 4 ≤ minLen.toNat := by first | decide | omega) : BaseIO UInt32 :=
+  MutByteSlice.rawLoadU32LE (b.ptr + off.toUInt64)
+
+/-- Unchecked-at-runtime little-endian `UInt32` store. -/
+@[inline]
+def setU32LE {minLen : UInt32} (b : BoundedMutByteSlice minLen) (off : UInt32) (v : UInt32)
+    (_h : off.toNat + 4 ≤ minLen.toNat := by first | decide | omega) : BaseIO Unit :=
+  MutByteSlice.rawStoreU32LE (b.ptr + off.toUInt64) v
+
+/-- Unchecked-at-runtime little-endian `UInt64` load. -/
+@[inline]
+def getU64LE {minLen : UInt32} (b : BoundedMutByteSlice minLen) (off : UInt32)
+    (_h : off.toNat + 8 ≤ minLen.toNat := by first | decide | omega) : BaseIO UInt64 :=
+  MutByteSlice.rawLoadU64LE (b.ptr + off.toUInt64)
+
+/-- Unchecked-at-runtime little-endian `UInt64` store. -/
+@[inline]
+def setU64LE {minLen : UInt32} (b : BoundedMutByteSlice minLen) (off : UInt32) (v : UInt64)
+    (_h : off.toNat + 8 ≤ minLen.toNat := by first | decide | omega) : BaseIO Unit :=
+  MutByteSlice.rawStoreU64LE (b.ptr + off.toUInt64) v
+
+/-- Unchecked-at-runtime big-endian `UInt16` load. -/
+@[inline]
+def getU16BE {minLen : UInt32} (b : BoundedMutByteSlice minLen) (off : UInt32)
+    (_h : off.toNat + 2 ≤ minLen.toNat := by first | decide | omega) : BaseIO UInt16 :=
+  MutByteSlice.rawLoadU16BE (b.ptr + off.toUInt64)
+
+/-- Unchecked-at-runtime big-endian `UInt16` store. -/
+@[inline]
+def setU16BE {minLen : UInt32} (b : BoundedMutByteSlice minLen) (off : UInt32) (v : UInt16)
+    (_h : off.toNat + 2 ≤ minLen.toNat := by first | decide | omega) : BaseIO Unit :=
+  MutByteSlice.rawStoreU16BE (b.ptr + off.toUInt64) v
+
+/-- Unchecked-at-runtime big-endian `UInt32` load. -/
+@[inline]
+def getU32BE {minLen : UInt32} (b : BoundedMutByteSlice minLen) (off : UInt32)
+    (_h : off.toNat + 4 ≤ minLen.toNat := by first | decide | omega) : BaseIO UInt32 :=
+  MutByteSlice.rawLoadU32BE (b.ptr + off.toUInt64)
+
+/-- Unchecked-at-runtime big-endian `UInt32` store. -/
+@[inline]
+def setU32BE {minLen : UInt32} (b : BoundedMutByteSlice minLen) (off : UInt32) (v : UInt32)
+    (_h : off.toNat + 4 ≤ minLen.toNat := by first | decide | omega) : BaseIO Unit :=
+  MutByteSlice.rawStoreU32BE (b.ptr + off.toUInt64) v
+
+/-- Unchecked-at-runtime big-endian `UInt64` load. -/
+@[inline]
+def getU64BE {minLen : UInt32} (b : BoundedMutByteSlice minLen) (off : UInt32)
+    (_h : off.toNat + 8 ≤ minLen.toNat := by first | decide | omega) : BaseIO UInt64 :=
+  MutByteSlice.rawLoadU64BE (b.ptr + off.toUInt64)
+
+/-- Unchecked-at-runtime big-endian `UInt64` store. -/
+@[inline]
+def setU64BE {minLen : UInt32} (b : BoundedMutByteSlice minLen) (off : UInt32) (v : UInt64)
+    (_h : off.toNat + 8 ≤ minLen.toNat := by first | decide | omega) : BaseIO Unit :=
+  MutByteSlice.rawStoreU64BE (b.ptr + off.toUInt64) v
+
+end BoundedMutByteSlice
 
 /--
 Unboxed single-field `UInt64` physical-address handle with linear/unique (`@*`) ownership.

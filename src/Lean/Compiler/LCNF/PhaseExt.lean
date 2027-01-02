@@ -223,6 +223,56 @@ def recordFinalImpureDecl (env : Environment) (name : Name) : Environment :=
   declOrderExt.modifyState env fun s =>
     (name :: s.1, s.2.insert name)
 
+/--
+Modules whose compiled impure declarations include at least one non-extern 0-arity declaration
+(including `private` ones) that may require a module initializer call at runtime.
+Stored per-module so downstream `EmitC` can soundly elide `initialize_<Mod>` for header-only
+`@[extern_inline]` modules without risking missing a private CAF initializer.
+-/
+builtin_initialize localRuntimeInitModExt : PersistentEnvExtension Unit Name Bool ←
+  registerPersistentEnvExtension {
+    mkInitial := pure false
+    addImportedFn := fun _ => pure false
+    addEntryFn := fun _ _ => true
+    exportEntriesFnEx := fun _ s =>
+      let entries := if s then #[()] else #[]
+      { exported := #[], server := #[], «private» := entries }
+    asyncMode := .sync
+    replay? := some fun _ newState _ s => s || newState
+  }
+
+def markLocalRuntimeInitMod (env : Environment) : Environment :=
+  if localRuntimeInitModExt.getState env then env
+  else localRuntimeInitModExt.addEntry env `local
+
+def modMarkedLocalRuntimeInit (env : Environment) (modIdx : ModuleIdx) : Bool :=
+  !(localRuntimeInitModExt.getModuleEntries env modIdx).isEmpty ||
+  !(localRuntimeInitModExt.getModuleIREntries env modIdx).isEmpty
+
+/--
+Tracks modules compiled with `saveImpure` from this compiler version so `EmitC` can distinguish
+"provably scanned and init-free" from "compiled by an older `stage0` without init tracking".
+-/
+builtin_initialize runtimeInitScannedModExt : PersistentEnvExtension Unit Name Bool ←
+  registerPersistentEnvExtension {
+    mkInitial := pure false
+    addImportedFn := fun _ => pure false
+    addEntryFn := fun _ _ => true
+    exportEntriesFnEx := fun _ s =>
+      let entries := if s then #[()] else #[]
+      { exported := #[], server := #[], «private» := entries }
+    asyncMode := .sync
+    replay? := some fun _ newState _ s => s || newState
+  }
+
+def markRuntimeInitScannedMod (env : Environment) : Environment :=
+  if runtimeInitScannedModExt.getState env then env
+  else runtimeInitScannedModExt.addEntry env `scanned
+
+def modRuntimeInitScanned (env : Environment) (modIdx : ModuleIdx) : Bool :=
+  !(runtimeInitScannedModExt.getModuleEntries env modIdx).isEmpty ||
+  !(runtimeInitScannedModExt.getModuleIREntries env modIdx).isEmpty
+
 def getImpureDeclIndices (env : Environment) (targets : Array Name) : Std.HashMap Name Nat := Id.run do
   let (names, set) := declOrderExt.getState env
   let mut map := Std.HashMap.emptyWithCapacity set.size

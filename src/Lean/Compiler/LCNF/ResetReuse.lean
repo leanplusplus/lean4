@@ -277,7 +277,19 @@ partial def Code.insertResetReuse (c : Code .impure) : ReuseM (Code .impure) := 
     let decl ← decl.updateValue value
     let k ← k.insertResetReuse
     return c.updateFun! decl k
-  | .let _ k | .uset _ _ _ k _ | .sset _ _ _ _ _ k _  =>
+  | .let ld k =>
+    let isFaGet := match ld.value with
+      | .fap fn _ =>
+        fn == `FixedArray.get || fn == `FixedArray.get._redArg ||
+        fn == `FixedArray.getU32 || fn == `FixedArray.getU32._redArg ||
+        fn == `FixedArray.getD || fn == `FixedArray.getD._redArg
+      | _ => false
+    if isFaGet then
+      withReader (fun ctx => { ctx with alreadyFound := ctx.alreadyFound.insert ld.fvarId }) do
+        return c.updateCont! (← k.insertResetReuse)
+    else
+      return c.updateCont! (← k.insertResetReuse)
+  | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ =>
     return c.updateCont! (← k.insertResetReuse)
   | .return .. | .jmp .. | .unreach .. => return c
   | .inc .. | .dec .. | .setTag .. | .oset .. | .del .. => unreachable!

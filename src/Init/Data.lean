@@ -55,3 +55,4 @@ public import Init.Data.Dyadic
 public import Init.Data.MutByteSlice
 public import Init.Data.DmaBuf
 public import Init.Data.ByteSpan
+public import Init.Data.FixedArray

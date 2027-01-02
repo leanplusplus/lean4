@@ -40,15 +40,20 @@ zero_alloc_fns = [
 
 for fn in zero_alloc_fns:
     body = extract_c_fn(c_src, fn)
-    assert "lean_alloc_ctor" not in body, f"{fn}: unexpected lean_alloc_ctor:\n{body}"
-    assert "lean_alloc_small" not in body, f"{fn}: unexpected lean_alloc_small:\n{body}"
-    assert "l_MutByteSlice_raw" not in body, f"{fn}: non-inlined rawLoad/rawStore:\n{body}"
-    assert "l_DmaBuf_fromPa(" not in body, f"{fn}: non-inlined DmaBuf.fromPa:\n{body}"
-    assert "l_DmaBuf_pa(" not in body, f"{fn}: non-inlined DmaBuf.pa:\n{body}"
-    assert "l_DmaBuf_intoPa(" not in body, f"{fn}: non-inlined DmaBuf.intoPa:\n{body}"
-    assert "memset(" not in body and "memcpy(" not in body, f"{fn}: unexpected libc call:\n{body}"
+    unbox_name = f"{fn}___unbox"
+    bodies = [body]
+    if f"{unbox_name}(" in c_src:
+        bodies.append(extract_c_fn(c_src, unbox_name))
+    for b in bodies:
+        assert "lean_alloc_ctor" not in b, f"{fn}: unexpected lean_alloc_ctor:\n{b}"
+        assert "lean_alloc_small" not in b, f"{fn}: unexpected lean_alloc_small:\n{b}"
+        assert "l_MutByteSlice_raw" not in b, f"{fn}: non-inlined rawLoad/rawStore:\n{b}"
+        assert "l_DmaBuf_fromPa(" not in b, f"{fn}: non-inlined DmaBuf.fromPa:\n{b}"
+        assert "l_DmaBuf_pa(" not in b, f"{fn}: non-inlined DmaBuf.pa:\n{b}"
+        assert "l_DmaBuf_intoPa(" not in b, f"{fn}: non-inlined DmaBuf.intoPa:\n{b}"
+        assert "memset(" not in b and "memcpy(" not in b, f"{fn}: unexpected libc call:\n{b}"
 
-all_ops = extract_c_fn(c_src, "l_testAllOps")
+all_ops = extract_c_fn(c_src, "l_testAllOps___unbox") if "l_testAllOps___unbox(" in c_src else extract_c_fn(c_src, "l_testAllOps")
 for builtin in ["__builtin_bswap16", "__builtin_bswap32", "__builtin_bswap64"]:
     assert builtin in all_ops, f"l_testAllOps: missing {builtin}:\n{all_ops}"
 

@@ -11,6 +11,8 @@ import Lean.Compiler.LCNF.EmitUtil
 import Lean.Compiler.NameMangling
 import Lean.Compiler.LCNF.PhaseExt
 import Lean.Compiler.ExportAttr
+import Lean.Compiler.ImplementedByAttr
+import Lean.Compiler.ZeroAllocAttr
 import Lean.Compiler.ModPkgExt
 import Lean.Compiler.LCNF.SimpleGroundExpr
 import Lean.Compiler.ClosedTermCache
@@ -20,6 +22,7 @@ import Lean.Compiler.InitAttr
 import Init.Omega
 import Init.While
 import Init.Data.String.TakeDrop
+import Init.Data.String.Legacy
 import Lean.Compiler.LCNF.MonoTypes
 import Lean.Compiler.LCNF.ToImpureType
 import Lean.Compiler.LCNF.Secret.Basic
@@ -118,6 +121,8 @@ public structure SecretCtorWipe where
 public inductive SecretWipeInfo where
   | single (ctor : SecretCtorWipe)
   | multi (typeName : Name) (hasScalar : Bool) (ctors : Array SecretCtorWipe)
+  | container (hasScalar : Bool) (ctors : Array SecretCtorWipe)
+  | array (elemTypeName : Name) (leafElemInfo? : Option CtorInfo)
   deriving Inhabited
 
 /-- Pointer-passed secret object argument in `.secret.json` (compatible with `lean-bincheck`). -/
@@ -233,6 +238,75 @@ public structure StackEmitHooks where
   `.stackLocal` allocation in the current function.
   -/
   onStackScopeExit? : Option StackScopeExitGenerator := none
+  deriving Inhabited
+
+/-- Element representation for a stack-lowered `FixedArray α N`. -/
+inductive FixedArrayElem where
+  | scalar (ty : UnboxScalars.UnboxScalarTy)
+  | struct (shape : UnboxScalars.UnboxReturnShape)
+  deriving Inhabited, BEq
+
+def FixedArrayElem.cType : FixedArrayElem → String
+  | .scalar ty => ty.toCType
+  | .struct sh => sh.structName
+
+/-- How a scalar or struct element value is materialized in freestanding C99. -/
+inductive FixedArrayVal where
+  | scalarVar (x : FVarId)
+  | scalarLit (bits : UInt64) (ty : UnboxScalars.UnboxScalarTy)
+  | structLeaves (vals : Array UnboxScalars.UnboxLeafExpr)
+  deriving Inhabited
+
+/-- A single `FixedArray.replicate N init` lowered to `<elemCType> _fa_k[N];`. -/
+structure FixedArrayInit where
+  arrName : String
+  len : Nat
+  elem : FixedArrayElem
+  initVal : FixedArrayVal
+  deriving Inhabited
+
+/-- A single `FixedArray.set`/`setU32` lowered to `_fa_k[idx] = val;`. -/
+structure FixedArraySet where
+  arrName : String
+  idxFv : FVarId
+  idxIsU32 : Bool
+  val : FixedArrayVal
+  deriving Inhabited
+
+/-- A single `FixedArray.get`/`getU32`/`getD` lowered directly to `_fa_k[idx]`. -/
+structure FixedArrayGet where
+  arrName : String
+  idxFv : FVarId
+  idxIsU32 : Bool
+  len : Nat
+  elem : FixedArrayElem
+  defaultVal? : Option FixedArrayVal := none
+  deriving Inhabited
+
+/-- Lowering plan for non-escaping stack-mutable `FixedArray α N` arrays in a function. -/
+structure FixedArrayPlan where
+  /-- Stack array declarations `(elemCType, arrName, len)`. -/
+  decls : Array (String × String × Nat) := #[]
+  /-- All `FVarId`s representing stack-lowered `FixedArray` handles (elide defs/jp params/RC). -/
+  arrayVars : FVarIdSet := {}
+  /-- Elided `.box` / `.ctor` / `get` result lets whose uses are completely lowered. -/
+  elidedLets : FVarIdSet := {}
+  /-- Elided `.sset`/`.uset` targets for scalarized struct elements. -/
+  elidedScalarWrites : FVarIdSet := {}
+  /-- `FixedArray.replicate` call sites. -/
+  inits : Std.HashMap FVarId FixedArrayInit := {}
+  /-- `FixedArray.set`/`setU32` call sites. -/
+  sets : Std.HashMap FVarId FixedArraySet := {}
+  /-- `FixedArray.get`/`getU32`/`getD` call sites. -/
+  gets : Std.HashMap FVarId FixedArrayGet := {}
+  /-- Scalar `unbox` lets reading a `FixedArrayGet` variable. -/
+  scalarUnboxReads : Std.HashMap FVarId FixedArrayGet := {}
+  /-- Struct `sproj`/`uproj`/`oproj` reads targeting a `FixedArrayGet` temp local `_fag_k`. -/
+  structGetVars : Std.HashMap FVarId (String × UnboxScalars.UnboxReturnShape) := {}
+  /-- Struct leaf reads (`sproj`/`uproj`/`unbox`) reading `_fag_k.f<j>`. -/
+  structLeafReads : Std.HashMap FVarId (String × Nat) := {}
+  /-- Unique `UnboxReturnShape`s whose C typedefs must be emitted. -/
+  usedShapes : Array UnboxScalars.UnboxReturnShape := #[]
   deriving Inhabited
 
 structure Context where
@@ -371,6 +445,14 @@ structure Context where
   Virtual `.optionShape` vars mapped to `(cVarName, tagLeafIdx)` for `cases` tag inspection.
   -/
   unboxOptionTags : Std.HashMap FVarId (String × Nat) := {}
+  /--
+  Active `@[value_type]` parameter / local scalarization plan for the current function body.
+  -/
+  vtPlan : UnboxScalars.ValueTypeLowering := {}
+  /--
+  Active stack-mutable `FixedArray` lowering plan for the current function body.
+  -/
+  faPlan : FixedArrayPlan := {}
 
 structure State where
   buf : String := ""
@@ -1012,6 +1094,64 @@ def secretWipeInfoForType? (env : Environment) (typeName : Name) :
     if refCtors.isEmpty then return none
     return some (.multi resolved hasScalar refCtors)
 
+/-- Resolve a concrete field type expression to a `@[secret]` child wipe descriptor. -/
+def secretChildEntryForExpr? (env : Environment) (fieldTy : Expr) :
+    CoreM (Option (Name × Option CtorInfo)) := do
+  let .const childTypeName _ := fieldTy.consumeMData.getAppFn.consumeMData | return none
+  let some resolved ← resolveSecretInductive? env childTypeName | return none
+  let some (.inductInfo civ) := env.find? resolved | return none
+  match civ.ctors with
+  | [childCtor] =>
+    let some cl ← (try some <$> getCtorLayout childCtor catch _ => pure none) | return none
+    if !cl.ctorInfo.isRef then return none
+    if ← ctorHasSecretInductiveChild env childCtor then
+      return some (resolved, none)
+    else
+      return some (resolved, some cl.ctorInfo)
+  | _ =>
+    if ← secretInductiveHasRefCtor env resolved then
+      return some (resolved, none)
+    else
+      return none
+
+/-- Resolve a concrete (possibly polymorphic) type expression to a `SecretWipeInfo`,
+    handling direct `@[secret]` inductives, containers (`Prod`, `Option`, `Except`, user structs)
+    holding `@[secret]` children, and `Array` of `@[secret]`. -/
+def secretWipeInfoForExpr? (env : Environment) (mty : Expr) :
+    CoreM (Option SecretWipeInfo) := do
+  if !Secret.hasAnySecretType env then return none
+  let ty := mty.consumeMData
+  let .const typeName _ := ty.getAppFn.consumeMData | return none
+  if let some w ← secretWipeInfoForType? env typeName then
+    return some w
+  let args := ty.getAppArgs
+  if typeName == ``Array && args.size >= 1 then
+    if let some (elemName, leafInfo?) ← secretChildEntryForExpr? env args[0]! then
+      return some (.array elemName leafInfo?)
+    return none
+  let some (.inductInfo iv) := env.find? typeName | return none
+  if args.size < iv.numParams then return none
+  let mut hasScalar := false
+  let mut refCtors : Array SecretCtorWipe := #[]
+  for c in iv.ctors do
+    let some (.ctorInfo cv) := env.find? c | continue
+    let some layout ← (try some <$> getCtorLayout c catch _ => pure none) | continue
+    if layout.ctorInfo.isScalar then
+      hasScalar := true
+    else if layout.ctorInfo.isRef && layout.ctorInfo.size > 0 then
+      let mut cur := instantiateForallPrefix cv.type (args.extract 0 cv.numParams)
+      let mut kids : Array (Nat × Name × Option CtorInfo) := #[]
+      for j in 0...cv.numFields do
+        let .forallE _ fieldTy body _ := cur | break
+        if let some (.object objIdx _) := layout.fieldInfo[j]? then
+          if let some (childName, leafInfo?) ← secretChildEntryForExpr? env fieldTy then
+            kids := kids.push (objIdx, childName, leafInfo?)
+        cur := body.instantiate1 erasedExpr
+      if !kids.isEmpty then
+        refCtors := refCtors.push { info := layout.ctorInfo, secretChildren := kids }
+  if refCtors.isEmpty then return none
+  return some (.container (hasScalar || refCtors.size < iv.ctors.length) refCtors)
+
 structure SecretWipeScanState where
   varMono : Std.HashMap FVarId Expr := {}
   exactCtor : Std.HashMap FVarId CtorInfo := {}
@@ -1037,9 +1177,8 @@ public partial def collectSecretWipeMap (decl : Decl .impure) (code : Code .impu
       wipeMap := wipeMap.insert fvarId (.single { info, secretChildren := kids })
   for (fvarId, mty) in finalSt.varMono do
     unless wipeMap.contains fvarId do
-      if let .const typeName _ := mty.consumeMData.getAppFn.consumeMData then
-        if let some w ← secretWipeInfoForType? env typeName then
-          wipeMap := wipeMap.insert fvarId w
+      if let some w ← secretWipeInfoForExpr? env mty then
+        wipeMap := wipeMap.insert fvarId w
   return wipeMap
 where
   visit (c : Code .impure) : StateRefT SecretWipeScanState CompilerM Unit := do
@@ -1288,6 +1427,538 @@ def paramsWithoutVoid (ps : Array (Param .impure)) :=
 def paramsWithoutErased (ps : Array (Param .impure)) :=
   ps.filter (!·.type.isErased)
 
+structure FaScanState where
+  defs : Std.HashMap FVarId (LetValue .impure) := {}
+  uses : Std.HashMap FVarId Nat := {}
+  scalarWrites : Std.HashMap FVarId (Array (Bool × Nat × Nat × FVarId × UnboxScalars.UnboxScalarTy)) := {}
+  jps : Std.HashMap FVarId (FunDecl .impure) := {}
+  jmpArgs : Std.HashMap FVarId (Array (Array (Arg .impure))) := {}
+  deriving Inhabited
+
+def faReplicateName : Name := `FixedArray.replicate
+def faGetNames : Array Name := #[`FixedArray.get, `FixedArray.get._redArg, `FixedArray.getU32, `FixedArray.getU32._redArg]
+def faGetIsU32 (fn : Name) : Bool := fn == `FixedArray.getU32 || fn == `FixedArray.getU32._redArg
+def faGetDNames : Array Name := #[`FixedArray.getD, `FixedArray.getD._redArg]
+def faSetNames : Array Name := #[`FixedArray.set, `FixedArray.set._redArg, `FixedArray.setU32, `FixedArray.setU32._redArg]
+def faSetIsU32 (fn : Name) : Bool := fn == `FixedArray.setU32 || fn == `FixedArray.setU32._redArg
+
+def faExtractNatLit? (defs : Std.HashMap FVarId (LetValue .impure)) (a : Arg .impure) : Option Nat :=
+  match a with
+  | .fvar fv =>
+    match defs[fv]? with
+    | some (.lit (.nat n)) => some n
+    | _ => none
+  | .erased => none
+
+def faLitToU64? : LitValue → Option UInt64
+  | .nat n => some n.toUInt64
+  | .uint8 v => some v.toUInt64
+  | .uint16 v => some v.toUInt64
+  | .uint32 v => some v.toUInt64
+  | .uint64 v => some v
+  | .usize v => some v
+  | .str _ => none
+
+def faDecodeGroundWithElem? (ground : SimpleGroundExpr) (elem : FixedArrayElem) : Option FixedArrayVal :=
+  match elem, ground with
+  | .scalar .usize, .ctor 0 #[] #[uv] #[] =>
+    some (.scalarLit uv .usize)
+  | .scalar ty, .ctor 0 #[] #[] bytes =>
+    match ty with
+    | .uint8 => if bytes.size >= 1 then some (.scalarLit (bytes.getD 0 0).toUInt64 .uint8) else none
+    | .uint16 =>
+      if bytes.size >= 2 then
+        let v := (bytes.getD 0 0).toUInt64 ||| ((bytes.getD 1 0).toUInt64 <<< 8)
+        some (.scalarLit v .uint16)
+      else none
+    | .uint32 | .float32 =>
+      if bytes.size >= 4 then
+        let v := (bytes.getD 0 0).toUInt64 ||| ((bytes.getD 1 0).toUInt64 <<< 8) |||
+                 ((bytes.getD 2 0).toUInt64 <<< 16) ||| ((bytes.getD 3 0).toUInt64 <<< 24)
+        some (.scalarLit v ty)
+      else none
+    | .uint64 | .usize | .float =>
+      if bytes.size >= 8 then
+        let v : UInt64 := Id.run do
+          let mut acc : UInt64 := 0
+          for i in 0...8 do acc := acc ||| ((bytes.getD i 0).toUInt64 <<< (i * 8).toUInt64)
+          return acc
+        some (.scalarLit v ty)
+      else none
+  | .struct (.scalarCtor cidx numUsize _ slots), .ctor ci #[] usizeArgs scalarArgs =>
+    if ci != cidx || usizeArgs.size != numUsize then none
+    else Id.run do
+      let mut out : Array UnboxScalars.UnboxLeafExpr := #[]
+      for slot in slots do
+        if slot.isUsize then
+          let some uv := usizeArgs[slot.wordIdx]? | return none
+          out := out.push (.lit uv .usize)
+        else
+          let off := slot.byteOffset
+          match slot.ty with
+          | .uint8 =>
+            if off + 1 > scalarArgs.size then return none
+            out := out.push (.lit (scalarArgs.getD off 0).toUInt64 .uint8)
+          | .uint16 =>
+            if off + 2 > scalarArgs.size then return none
+            let v := (scalarArgs.getD off 0).toUInt64 ||| ((scalarArgs.getD (off + 1) 0).toUInt64 <<< 8)
+            out := out.push (.lit v .uint16)
+          | .uint32 | .float32 =>
+            if off + 4 > scalarArgs.size then return none
+            let v := (scalarArgs.getD off 0).toUInt64 ||| ((scalarArgs.getD (off + 1) 0).toUInt64 <<< 8) |||
+                     ((scalarArgs.getD (off + 2) 0).toUInt64 <<< 16) ||| ((scalarArgs.getD (off + 3) 0).toUInt64 <<< 24)
+            out := out.push (.lit v slot.ty)
+          | .uint64 | .float =>
+            if off + 8 > scalarArgs.size then return none
+            let v : UInt64 := Id.run do
+              let mut acc : UInt64 := 0
+              for i in 0...8 do acc := acc ||| ((scalarArgs.getD (off + i) 0).toUInt64 <<< (i * 8).toUInt64)
+              return acc
+            out := out.push (.lit v slot.ty)
+          | .usize => return none
+      return some (.structLeaves out)
+  | _, _ => none
+
+def faExtractClosedDeclVal? (env : Environment) (cdecl : Decl .impure) : Option (FixedArrayElem × FixedArrayVal) :=
+  if !cdecl.params.isEmpty then none
+  else match cdecl.value with
+    | .code body =>
+      let rec go (c : Code .impure) (lits : Std.HashMap FVarId UInt64)
+          (boxed : Std.HashMap FVarId (UnboxScalars.UnboxScalarTy × UInt64))
+          (ctors : Std.HashMap FVarId (Nat × Nat × Nat × Name))
+          (writes : Std.HashMap FVarId (Array (Bool × Nat × Nat × UInt64 × UnboxScalars.UnboxScalarTy)))
+          : Option (FixedArrayElem × FixedArrayVal) :=
+        match c with
+        | .let ld k =>
+          match ld.value with
+          | .lit lv =>
+            match faLitToU64? lv with
+            | some u => go k (lits.insert ld.fvarId u) boxed ctors writes
+            | none => none
+          | .box bty rawFv =>
+            match UnboxScalars.UnboxScalarTy.ofImpureType? bty, lits[rawFv]? with
+            | some sty, some u => go k lits (boxed.insert ld.fvarId (sty, u)) ctors writes
+            | _, _ => none
+          | .ctor info #[] =>
+            let tyName := info.name.getPrefix
+            if info.size == 0 && (info.usize > 0 || info.ssize > 0) &&
+               isValueType env tyName && !Secret.isSecretType env tyName then
+              go k lits boxed (ctors.insert ld.fvarId (info.cidx, info.usize, info.ssize, tyName)) writes
+            else none
+          | _ => none
+        | .uset x i y k =>
+          match lits[y]? with
+          | some u => go k lits boxed ctors (writes.insert x ((writes.getD x #[]).push (true, i, 0, u, .usize)))
+          | none => none
+        | .sset x i off y ty k =>
+          match UnboxScalars.UnboxScalarTy.ofImpureType? ty, lits[y]? with
+          | some sty, some u => go k lits boxed ctors (writes.insert x ((writes.getD x #[]).push (false, i, off, u, sty)))
+          | _, _ => none
+        | .return r =>
+          if let some (sty, u) := boxed[r]? then
+            some (.scalar sty, .scalarLit u sty)
+          else if let some (cidx, nUsize, nSsize, _) := ctors[r]? then
+            let ws := writes.getD r #[]
+            if ws.isEmpty || ws.size > UnboxScalars.maxUnboxFields then none
+            else
+              let sorted := ws.qsort fun (u1, w1, b1, _, _) (u2, w2, b2, _, _) =>
+                if u1 != u2 then u1 else if w1 != w2 then w1 < w2 else b1 < b2
+              let slots := sorted.map fun (isU, wIdx, bOff, _, ty) =>
+                ({ isUsize := isU, wordIdx := wIdx, byteOffset := bOff, ty } : UnboxScalars.ScalarFieldSlot)
+              let leaves := sorted.map fun (_, _, _, u, ty) => UnboxScalars.UnboxLeafExpr.lit u ty
+              some (.struct (.scalarCtor cidx nUsize nSsize slots), .structLeaves leaves)
+          else none
+        | _ => none
+      go body {} {} {} {}
+    | _ => none
+
+def faExtractElemVal? (env : Environment) (localDeclMap : Std.HashMap Name (Decl .impure))
+    (defs : Std.HashMap FVarId (LetValue .impure))
+    (scalarWrites : Std.HashMap FVarId (Array (Bool × Nat × Nat × FVarId × UnboxScalars.UnboxScalarTy)))
+    (a : Arg .impure) (expectedElem? : Option FixedArrayElem := none)
+    : Option (FixedArrayElem × FixedArrayVal × FVarIdSet × FVarIdSet) :=
+  match a with
+  | .erased => none
+  | .fvar fv =>
+    match defs[fv]? with
+    | some (.box bty rawFv) =>
+      match UnboxScalars.UnboxScalarTy.ofImpureType? bty with
+      | some sty => some (.scalar sty, .scalarVar rawFv, ({} : FVarIdSet).insert fv, {})
+      | none => none
+    | some (.ctor info #[]) =>
+      let tyName := info.name.getPrefix
+      if info.size != 0 || (info.usize == 0 && info.ssize == 0) ||
+         !isValueType env tyName || Secret.isSecretType env tyName then none
+      else
+        let ws := scalarWrites.getD fv #[]
+        if ws.isEmpty || ws.size > UnboxScalars.maxUnboxFields then none
+        else
+          let sorted := ws.qsort fun (u1, w1, b1, _, _) (u2, w2, b2, _, _) =>
+            if u1 != u2 then u1 else if w1 != w2 then w1 < w2 else b1 < b2
+          let slots := sorted.map fun (isU, wIdx, bOff, _, ty) =>
+            ({ isUsize := isU, wordIdx := wIdx, byteOffset := bOff, ty } : UnboxScalars.ScalarFieldSlot)
+          let leaves := sorted.map fun (_, _, _, sfv, _) => UnboxScalars.UnboxLeafExpr.fvar sfv
+          some (.struct (.scalarCtor info.cidx info.usize info.ssize slots), .structLeaves leaves,
+                ({} : FVarIdSet).insert fv, ({} : FVarIdSet).insert fv)
+    | some (.fap constFn #[]) =>
+      let groundRes :=
+        if isSimpleGroundDecl env constFn then
+          match getSimpleGroundExprWithResolvedRefs env constFn with
+          | some g =>
+            match expectedElem? with
+            | some el => (faDecodeGroundWithElem? g el).map (el, ·, ({} : FVarIdSet).insert fv, ({} : FVarIdSet))
+            | none =>
+              match g with
+              | .ctor 0 #[] #[uv] #[] => some (.scalar .usize, .scalarLit uv .usize, ({} : FVarIdSet).insert fv, {})
+              | .ctor 0 #[] #[] bytes =>
+                if bytes.size == 4 then
+                  let v := (bytes.getD 0 0).toUInt64 ||| ((bytes.getD 1 0).toUInt64 <<< 8) |||
+                           ((bytes.getD 2 0).toUInt64 <<< 16) ||| ((bytes.getD 3 0).toUInt64 <<< 24)
+                  some (.scalar .uint32, .scalarLit v .uint32, ({} : FVarIdSet).insert fv, {})
+                else if bytes.size == 8 then
+                  let v : UInt64 := Id.run do
+                    let mut acc : UInt64 := 0
+                    for i in 0...8 do acc := acc ||| ((bytes.getD i 0).toUInt64 <<< (i * 8).toUInt64)
+                    return acc
+                  some (.scalar .uint64, .scalarLit v .uint64, ({} : FVarIdSet).insert fv, {})
+                else none
+              | _ => none
+          | none => none
+        else none
+      match groundRes with
+      | some r => some r
+      | none =>
+        match localDeclMap[constFn]? with
+        | some cdecl =>
+          (faExtractClosedDeclVal? env cdecl).map fun (el, v) => (el, v, ({} : FVarIdSet).insert fv, {})
+        | none => none
+    | _ => none
+
+def declMentionsSecretType (env : Environment) (declName : Name) : Bool :=
+  match env.find? declName with
+  | some (.defnInfo di) =>
+    UnboxScalars.exprMentionsSecretType env di.type ||
+    UnboxScalars.exprMentionsSecretType env di.value
+  | some ci => UnboxScalars.exprMentionsSecretType env ci.type
+  | none => false
+
+/-- Analyze non-escaping local `FixedArray.replicate` chains (including `jp` loops) in `decl`. -/
+partial def analyzeFixedArrays (env : Environment) (localDecls : Array (Decl .impure)) (decl : Decl .impure) : FixedArrayPlan := Id.run do
+  if isBoxedName decl.name then return {}
+  -- Never lower any `FixedArray` in a declaration whose signature or body mentions a `@[secret]` type
+  -- (catches both multi-field and single-field `@[secret]` structs erased to `UInt64` in mono IR).
+  if declMentionsSecretType env decl.name then return {}
+  let .code code := decl.value | return {}
+  let localDeclMap : Std.HashMap Name (Decl .impure) :=
+    localDecls.foldl (init := {}) fun m d => m.insert d.name d
+  let bump (m : Std.HashMap FVarId Nat) (x : FVarId) := m.insert x (m.getD x 0 + 1)
+  let bumpArg (m : Std.HashMap FVarId Nat) (a : Arg .impure) :=
+    match a with | .fvar x => bump m x | .erased => m
+  let rec scan (c : Code .impure) (st : FaScanState) : FaScanState :=
+    match c with
+    | .let ld k =>
+      let ds := st.defs.insert ld.fvarId ld.value
+      let us := match ld.value with
+        | .oproj _ y | .uproj _ y | .sproj _ _ y | .reset _ y | .isShared y | .box _ y | .unbox y => bump st.uses y
+        | .ctor _ args | .fap _ args | .pap _ args => args.foldl bumpArg st.uses
+        | .fvar f args | .reuse f _ _ args => args.foldl bumpArg (bump st.uses f)
+        | .lit _ | .erased => st.uses
+      scan k { st with defs := ds, uses := us }
+    | .jp jd k =>
+      let st1 := scan jd.value { st with jps := st.jps.insert jd.fvarId jd }
+      scan k st1
+    | .jmp j args =>
+      { st with uses := args.foldl bumpArg st.uses, jmpArgs := st.jmpArgs.insert j ((st.jmpArgs.getD j #[]).push args) }
+    | .cases cs =>
+      cs.alts.foldl (init := { st with uses := bump st.uses cs.discr }) fun acc alt => scan alt.getCode acc
+    | .uset x i y k =>
+      let prev := st.scalarWrites.getD x #[]
+      scan k { st with uses := bump st.uses y, scalarWrites := st.scalarWrites.insert x (prev.push (true, i, 0, y, .usize)) }
+    | .sset x i off y ty k =>
+      let sw := match UnboxScalars.UnboxScalarTy.ofImpureType? ty with
+        | some sty => st.scalarWrites.insert x ((st.scalarWrites.getD x #[]).push (false, i, off, y, sty))
+        | none => st.scalarWrites
+      scan k { st with uses := bump st.uses y, scalarWrites := sw }
+    | .oset x _ y k => scan k { st with uses := bumpArg (bump st.uses x) y }
+    | .setTag _ _ k | .dec _ _ _ _ _ k | .del _ k => scan k st
+    | .inc _ _ _ _ k => scan k st
+    | .return r => { st with uses := bump st.uses r }
+    | .unreach _ => st
+  let st := scan code {}
+  let defs := st.defs
+  let scalarWrites := st.scalarWrites
+  let jps := st.jps
+  let jmpArgs := st.jmpArgs
+  let uses := st.uses
+  -- Also recognize `FixedArray` `let` bindings created by `FixedArray.replicate`.
+  let mut decls : Array (String × String × Nat) := #[]
+  let mut arrayVars : FVarIdSet := {}
+  let mut elidedLets : FVarIdSet := {}
+  let mut elidedScalarWrites : FVarIdSet := {}
+  let mut inits : Std.HashMap FVarId FixedArrayInit := {}
+  let mut sets : Std.HashMap FVarId FixedArraySet := {}
+  let mut gets : Std.HashMap FVarId FixedArrayGet := {}
+  let mut scalarUnboxReads : Std.HashMap FVarId FixedArrayGet := {}
+  let mut structGetVars : Std.HashMap FVarId (String × UnboxScalars.UnboxReturnShape) := {}
+  let mut structLeafReads : Std.HashMap FVarId (String × Nat) := {}
+  let mut usedShapes : Array UnboxScalars.UnboxReturnShape := #[]
+  let mut faCounter : Nat := 0
+  let mut fagCounter : Nat := 0
+  for (repFv, defVal) in defs do
+    let .fap fn args := defVal | continue
+    if fn != faReplicateName || args.size < 3 then continue
+    let some len := faExtractNatLit? defs args[args.size - 2]! | continue
+    if len == 0 || len > 1024 then continue
+    let initArg := args[args.size - 1]!
+    -- Propagate equivalence class from `repFv` through `set`/`setU32` and `jp` params.
+    let mut cls : FVarIdSet := ({} : FVarIdSet).insert repFv
+    let mut changed := true
+    while changed do
+      changed := false
+      for (fv, dv) in defs do
+        if cls.contains fv then continue
+        if let .fap sfn sargs := dv then
+          if faSetNames.contains sfn && sargs.size >= 3 then
+            let aArg := if sargs.size >= 6 then sargs[2]! else sargs[0]!
+            if let .fvar aFv := aArg then
+              if cls.contains aFv then
+                cls := cls.insert fv
+                changed := true
+      for (jId, jd) in jps do
+        let some incoming := jmpArgs[jId]? | continue
+        if incoming.isEmpty then continue
+        for h : pi in 0...jd.params.size do
+          let pFv := jd.params[pi].fvarId
+          if cls.contains pFv then continue
+          let allInCls := incoming.all fun jargs =>
+            match jargs[pi]? with
+            | some (.fvar aFv) => cls.contains aFv
+            | _ => false
+          if allInCls then
+            cls := cls.insert pFv
+            changed := true
+    -- Resolve `elem` + `initVal` (falling back to inferring `elem` from `set`/`setU32` if `init` is a ground struct).
+    let initRes? := faExtractElemVal? env localDeclMap defs scalarWrites initArg
+    let mut elem? : Option FixedArrayElem := initRes?.map (·.1)
+    if elem?.isNone then
+      for (_, dv) in defs do
+        let .fap lfn largs := dv | continue
+        if faSetNames.contains lfn && largs.size >= 3 then
+          let aArg := if largs.size >= 6 then largs[2]! else largs[0]!
+          let vArg := if largs.size >= 6 then largs[4]! else largs[2]!
+          if let .fvar aFv := aArg then
+            if cls.contains aFv then
+              if let some (ve, _, _, _) := faExtractElemVal? env localDeclMap defs scalarWrites vArg then
+                elem? := some ve
+                break
+    let some elem := elem? | continue
+    let some (_, initVal, initElidL, initElidSW) :=
+      initRes? <|> faExtractElemVal? env localDeclMap defs scalarWrites initArg (some elem) | continue
+    -- Verify NO var in `cls` escapes anywhere in `code`.
+    let rec okUses (c : Code .impure) : Bool :=
+      match c with
+      | .let ld k =>
+        let ok := match ld.value with
+          | .fap lfn largs =>
+            if lfn == faReplicateName && ld.fvarId == repFv then true
+            else if faSetNames.contains lfn && largs.size >= 3 then
+              let aArg := if largs.size >= 6 then largs[2]! else largs[0]!
+              let vArg := if largs.size >= 6 then largs[4]! else largs[2]!
+              let aOk := match aArg with | .fvar x => !cls.contains x || cls.contains ld.fvarId | .erased => true
+              let vOk := match vArg with | .fvar x => !cls.contains x | .erased => true
+              aOk && vOk
+            else if faGetNames.contains lfn && largs.size >= 2 then
+              let aArg := if largs.size >= 5 then largs[2]! else largs[0]!
+              let iArg := if largs.size >= 5 then largs[3]! else largs[1]!
+              let iOk := match iArg with | .fvar x => !cls.contains x | .erased => true
+              let _ := aArg
+              iOk
+            else if faGetDNames.contains lfn && largs.size >= 4 then
+              let aArg := if largs.size >= 5 then largs[2]! else largs[1]!
+              let _ := aArg
+              true
+            else
+              !largs.any fun a => match a with | .fvar x => cls.contains x | .erased => false
+          | .oproj _ x | .uproj _ x | .sproj _ _ x | .reset _ x | .isShared x | .box _ x | .unbox x => !cls.contains x
+          | .ctor _ args | .pap _ args => !args.any fun a => match a with | .fvar x => cls.contains x | .erased => false
+          | .fvar f args | .reuse f _ _ args => !cls.contains f && !args.any fun a => match a with | .fvar x => cls.contains x | .erased => false
+          | .lit _ | .erased => true
+        ok && okUses k
+      | .jp jd k => okUses jd.value && okUses k
+      | .jmp j jargs =>
+        match jps[j]? with
+        | none => !jargs.any fun a => match a with | .fvar x => cls.contains x | .erased => false
+        | some jd => Id.run do
+          for h : i in 0...jargs.size do
+            if let .fvar x := jargs[i] then
+              if cls.contains x then
+                match jd.params[i]? with
+                | some jp => if !cls.contains jp.fvarId then return false
+                | none => return false
+          return true
+      | .cases cs => !cls.contains cs.discr && cs.alts.all fun alt => okUses alt.getCode
+      | .oset x _ y k => !cls.contains x && (match y with | .fvar yf => !cls.contains yf | .erased => true) && okUses k
+      | .uset x _ y k | .sset x _ _ y _ k => !cls.contains x && !cls.contains y && okUses k
+      | .setTag x _ k => !cls.contains x && okUses k
+      | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => okUses k
+      | .return r => !cls.contains r
+      | .unreach _ => true
+    if !okUses code then continue
+    -- All `set` and `get` values must be compatible with `elem`.
+    let mut localSets : Array (FVarId × FixedArraySet) := #[]
+    let mut localGets : Array (FVarId × FixedArrayGet) := #[]
+    let mut localElidL : FVarIdSet := initElidL
+    let mut localElidSW : FVarIdSet := initElidSW
+    let mut localConsumed : Std.HashMap FVarId Nat :=
+      initElidL.foldl (init := {}) fun m x => m.insert x 1
+    let bumpConsumed (m : Std.HashMap FVarId Nat) (s : FVarIdSet) : Std.HashMap FVarId Nat :=
+      s.foldl (init := m) fun acc x => acc.insert x (acc.getD x 0 + 1)
+    let mut validOps := true
+    let arrName := s!"_fa_{faCounter}"
+    for (fv, dv) in defs do
+      let .fap lfn largs := dv | continue
+      if faSetNames.contains lfn && largs.size >= 3 then
+        let aArg := if largs.size >= 6 then largs[2]! else largs[0]!
+        let iArg := if largs.size >= 6 then largs[3]! else largs[1]!
+        let vArg := if largs.size >= 6 then largs[4]! else largs[2]!
+        let .fvar aFv := aArg | continue
+        if !cls.contains aFv then continue
+        let .fvar iFv := iArg | validOps := false; break
+        match faExtractElemVal? env localDeclMap defs scalarWrites vArg (some elem) with
+        | some (ve, vv, elL, elSW) =>
+          if ve != elem then validOps := false; break
+          localSets := localSets.push (fv, { arrName, idxFv := iFv, idxIsU32 := faSetIsU32 lfn, val := vv })
+          localConsumed := bumpConsumed localConsumed elL
+          for x in elL do localElidL := localElidL.insert x
+          for x in elSW do localElidSW := localElidSW.insert x
+        | none => validOps := false; break
+      else if faGetNames.contains lfn && largs.size >= 2 then
+        let aArg := if largs.size >= 5 then largs[2]! else largs[0]!
+        let iArg := if largs.size >= 5 then largs[3]! else largs[1]!
+        let .fvar aFv := aArg | continue
+        if !cls.contains aFv then continue
+        let .fvar iFv := iArg | validOps := false; break
+        localGets := localGets.push (fv, { arrName, idxFv := iFv, idxIsU32 := faGetIsU32 lfn, len, elem })
+      else if faGetDNames.contains lfn && largs.size >= 4 then
+        let aArg := if largs.size >= 5 then largs[2]! else largs[1]!
+        let iArg := if largs.size >= 5 then largs[3]! else largs[2]!
+        let dArg := if largs.size >= 5 then largs[4]! else largs[3]!
+        let .fvar aFv := aArg | continue
+        if !cls.contains aFv then continue
+        let .fvar iFv := iArg | validOps := false; break
+        match faExtractElemVal? env localDeclMap defs scalarWrites dArg (some elem) with
+        | some (de, dv, elL, elSW) =>
+          if de != elem then validOps := false; break
+          localGets := localGets.push (fv, { arrName, idxFv := iFv, idxIsU32 := false, len, elem, defaultVal? := some dv })
+          localConsumed := bumpConsumed localConsumed elL
+          for x in elL do localElidL := localElidL.insert x
+          for x in elSW do localElidSW := localElidSW.insert x
+        | none => validOps := false; break
+    if !validOps then continue
+    -- Ensure no `get`/`getU32`/`getD` result escapes or flows into `.isShared`/`.reset`/calls.
+    let getFvs : FVarIdSet := localGets.foldl (init := {}) fun s (fv, _) => s.insert fv
+    let rec okGetUses (c : Code .impure) : Bool :=
+      match c with
+      | .let ld k =>
+        let ok :=
+          if getFvs.contains ld.fvarId then
+            true
+          else
+            let argHasGet (args : Array (Arg .impure)) :=
+              args.any fun a => match a with | .fvar x => getFvs.contains x | .erased => false
+            match ld.value with
+            | .unbox x =>
+              match elem with
+              | .scalar _ => true
+              | .struct _ => !getFvs.contains x
+            | .sproj _ _ x | .uproj _ x =>
+              match elem with
+              | .scalar _ => !getFvs.contains x
+              | .struct _ => true
+            | .oproj _ x | .reset _ x | .isShared x | .box _ x => !getFvs.contains x
+            | .ctor _ args | .fap _ args | .pap _ args => !argHasGet args
+            | .fvar f args | .reuse f _ _ args => !getFvs.contains f && !argHasGet args
+            | .lit _ | .erased => true
+        ok && okGetUses k
+      | .jp jd k => okGetUses jd.value && okGetUses k
+      | .jmp _ jargs =>
+        !jargs.any fun a => match a with | .fvar x => getFvs.contains x | .erased => false
+      | .cases cs => !getFvs.contains cs.discr && cs.alts.all fun alt => okGetUses alt.getCode
+      | .oset x _ y k =>
+        !getFvs.contains x && (match y with | .fvar yf => !getFvs.contains yf | .erased => true) && okGetUses k
+      | .uset x _ y k | .sset x _ _ y _ k =>
+        !getFvs.contains x && !getFvs.contains y && okGetUses k
+      | .setTag x _ k => !getFvs.contains x && okGetUses k
+      | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k => okGetUses k
+      | .return r => !getFvs.contains r
+      | .unreach _ => true
+    if !okGetUses code then continue
+    -- Commit this stack array!
+    faCounter := faCounter + 1
+    decls := decls.push (elem.cType, arrName, len)
+    if let .struct sh := elem then
+      if !usedShapes.any (·.structName == sh.structName) then
+        usedShapes := usedShapes.push sh
+    for x in cls do arrayVars := arrayVars.insert x
+    -- Only elide element constructors / boxed scalars when ALL real uses were consumed by this array.
+    for x in localElidL do
+      if uses.getD x 0 <= localConsumed.getD x 0 then
+        elidedLets := elidedLets.insert x
+    for x in localElidSW do
+      if uses.getD x 0 <= localConsumed.getD x 0 then
+        elidedScalarWrites := elidedScalarWrites.insert x
+    inits := inits.insert repFv { arrName, len, elem, initVal }
+    for (fv, st) in localSets do sets := sets.insert fv st
+    for (fv, gt) in localGets do
+      gets := gets.insert fv gt
+      match elem with
+      | .scalar _ =>
+        for (ufv, udv) in defs do
+          if let .unbox src := udv then
+            if src == fv then
+              scalarUnboxReads := scalarUnboxReads.insert ufv gt
+        elidedLets := elidedLets.insert fv
+      | .struct sh =>
+        let gName := s!"_fag_{fagCounter}"
+        fagCounter := fagCounter + 1
+        structGetVars := structGetVars.insert fv (gName, sh)
+        for (sfv, sdv) in defs do
+          match sdv with
+          | .sproj n off src =>
+            if src == fv then
+              match sh with
+              | .scalarCtor _ _ _ slots =>
+                for h : j in 0...slots.size do
+                  let sl := slots[j]
+                  if !sl.isUsize && sl.wordIdx == n && sl.byteOffset == off then
+                    structLeafReads := structLeafReads.insert sfv (gName, j)
+              | _ => pure ()
+          | .uproj i src =>
+            if src == fv then
+              match sh with
+              | .scalarCtor _ _ _ slots =>
+                for h : j in 0...slots.size do
+                  let sl := slots[j]
+                  if sl.isUsize && sl.wordIdx == i then
+                    structLeafReads := structLeafReads.insert sfv (gName, j)
+              | _ => pure ()
+          | _ => pure ()
+  return {
+    decls, arrayVars, elidedLets, elidedScalarWrites,
+    inits, sets, gets, scalarUnboxReads, structGetVars, structLeafReads, usedShapes
+  }
+
+def emitUnboxStructTypedef (shape : UnboxScalars.UnboxReturnShape) : EmitM Unit := do
+  let name := shape.structName
+  unless (← get).emittedUnboxStructs.contains name do
+    modify fun s => { s with emittedUnboxStructs := s.emittedUnboxStructs.insert name }
+    emit shape.renderTypedef
+
+def vtCVarToString (cv : Sum FVarId String) : EmitM String :=
+  match cv with
+  | .inl fv => EmitToString.toEmitString fv
+  | .inr s => pure s
+
 def emitFnDecls : EmitM Unit := do
   let env ← getEnv
   (← getOtherModuleDecls).forM fun sig => do
@@ -1309,28 +1980,38 @@ def emitFnDecls : EmitM Unit := do
         emitFnDecl decl false
         emitUnboxFnDeclIfNeeded decl.toSignature false
 where
-  emitUnboxStructTypedef (shape : UnboxScalars.UnboxReturnShape) : EmitM Unit := do
-    let name := shape.structName
-    unless (← get).emittedUnboxStructs.contains name do
-      modify fun s => { s with emittedUnboxStructs := s.emittedUnboxStructs.insert name }
-      emit shape.renderTypedef
-
   emitUnboxFnDeclIfNeeded (sig : Signature .impure) (isExternal : Bool) : EmitM Unit := do
-    let opts ← getOptions
-    if !compiler.unboxScalars.get opts then return ()
     let env ← getEnv
-    let some shape := UnboxScalars.getUnboxReturnShape? env sig.name | return ()
-    emitUnboxStructTypedef shape
+    if isSecretFnForCodegen env sig.name || (Secret.getSecretScrubBytes? env sig.name).isSome then
+      return ()
+    let usig? := UnboxScalars.getUnboxSig? env sig.name <|>
+      (UnboxScalars.getUnboxReturnShape? env sig.name).map fun s => { retShape? := some s }
+    let some usig := usig? | return ()
+    if usig.retShape?.isNone && !usig.hasUnboxParams then return ()
+    if let some retSh := usig.retShape? then
+      emitUnboxStructTypedef retSh
+    for pSh? in usig.paramShapes do
+      if let some pSh := pSh? then
+        emitUnboxStructTypedef pSh
     let cppBaseName ← toCName sig.name
     if isExternal then
       emit "extern "
     else
       emit "LEAN_EXPORT "
-    emit shape.structName; emit " "; emit cppBaseName; emit "___unbox("
-    let ps := paramsWithoutVoid sig.params
-    ps.size.forM fun i _ => do
-      if i > 0 then emit ", "
-      emit ps[i].type.toCType
+    let retCTy := match usig.retShape? with
+      | some r => r.structName
+      | none => sig.type.toCType
+    emit retCTy; emit " "; emit cppBaseName; emit "___unbox("
+    let mut emitted := false
+    for h : i in 0...sig.params.size do
+      let p := sig.params[i]
+      if !p.type.isVoid then
+        if emitted then emit ", "
+        let pCTy := match usig.paramShapes[i]?.join with
+          | some pSh => pSh.structName
+          | none => p.type.toCType
+        emit pCTy
+        emitted := true
     emitLn ");"
   emitExternDecl (sig : Signature .impure) (externName : String) : EmitM Unit := do
     let env ← getEnv
@@ -1421,6 +2102,10 @@ where
         go k didChange
       else if ctx.unboxVirtVars.contains decl.fvarId || ctx.unboxKnownShared.contains decl.fvarId then
         go k didChange
+      else if ctx.vtPlan.virtVars.contains decl.fvarId then
+        go k didChange
+      else if ctx.faPlan.arrayVars.contains decl.fvarId || ctx.faPlan.elidedLets.contains decl.fvarId || ctx.faPlan.structGetVars.contains decl.fvarId then
+        go k didChange
       else if ctx.unboxCalleePlan?.any (·.elidedLets.contains decl.fvarId) then
         go k didChange
       else if let some plan := ctx.unboxCalleePlan?.filter (·.forwardedCalls.contains decl.fvarId) then
@@ -1447,7 +2132,7 @@ where
     | .jp decl k =>
       let mut anyDecl := false
       for p in decl.params do
-        if ctx.sroaKnownUnshared.contains p.fvarId || ctx.unboxKnownShared.contains p.fvarId then
+        if ctx.sroaKnownUnshared.contains p.fvarId || ctx.unboxKnownShared.contains p.fvarId || ctx.faPlan.arrayVars.contains p.fvarId then
           continue
         else if let some plan := ctx.unboxCalleePlan? then
           if plan.unboxedJpParams.contains p.fvarId then
@@ -1731,6 +2416,27 @@ where
         for h : i in 0...childVars.size do
           emitLn s!"lean_ctor_set({target}, {i}, {childVars[i]});"
         return k
+    | .mixedCtor cidx fields numUsize ssize slots =>
+      withEmitBlock do
+        let mut k := leafIdx
+        let mut childVars : Array String := Array.emptyWithCapacity fields.size
+        for h : i in 0...fields.size do
+          let cv := s!"_upk_{depth}_{i}"
+          childVars := childVars.push cv
+          emitLn s!"lean_object* {cv};"
+          k ← go fields[i] k cv (depth + 1)
+        let payloadSz := ctorScalarSizeExpression numUsize ssize
+        emitLn s!"{target} = lean_alloc_ctor({cidx}, {fields.size}, {payloadSz});"
+        for h : i in 0...childVars.size do
+          emitLn s!"lean_ctor_set({target}, {i}, {childVars[i]});"
+        for slot in slots do
+          if slot.isUsize then
+            emitLn s!"lean_ctor_set_usize({target}, {slot.wordIdx}, {srcExpr}.f{k});"
+          else
+            let offExpr := offsetExpression slot.wordIdx slot.byteOffset
+            emitLn s!"{slot.ty.ssetOpName}({target}, {offExpr}, {srcExpr}.f{k});"
+          k := k + 1
+        return k
 
 /-- Runtime zero-alloc unpack of an owned `lean_object*` of known `UnboxReturnShape` into
     consecutive fields of `dstExpr` starting at `leafIdx`. -/
@@ -1762,6 +2468,23 @@ partial def emitUnboxUnpackObj (sub : UnboxScalars.UnboxReturnShape) (srcExpr : 
         let cv := s!"_unp_{depth}_{i}"
         emitLn s!"lean_object* {cv} = lean_ctor_get({srcExpr}, {i});"
         k ← emitUnboxUnpackObj fields[i] cv dstExpr k false (depth + 1)
+      if owned then
+        emitLn s!"lean_dec({srcExpr});"
+      return k
+  | .mixedCtor _ fields _ _ slots =>
+    withEmitBlock do
+      let mut k := leafIdx
+      for h : i in 0...fields.size do
+        let cv := s!"_unp_{depth}_{i}"
+        emitLn s!"lean_object* {cv} = lean_ctor_get({srcExpr}, {i});"
+        k ← emitUnboxUnpackObj fields[i] cv dstExpr k false (depth + 1)
+      for slot in slots do
+        if slot.isUsize then
+          emitLn s!"{dstExpr}.f{k} = lean_ctor_get_usize({srcExpr}, {slot.wordIdx});"
+        else
+          let offExpr := offsetExpression slot.wordIdx slot.byteOffset
+          emitLn s!"{dstExpr}.f{k} = {slot.ty.sprojOpName}({srcExpr}, {offExpr});"
+        k := k + 1
       if owned then
         emitLn s!"lean_dec({srcExpr});"
       return k
@@ -1799,6 +2522,13 @@ def emitAssignUnboxLeaves (dstExpr : String) (vals : Array UnboxScalars.UnboxLea
         k := k + 1
       | none => unreachable!
     | .unpackObj x sub =>
+      if let some (cv, xSh, baseIdx, _) := (← read).vtPlan.structRefs[x]? then
+        if xSh == sub then
+          let cvStr ← vtCVarToString cv
+          for j in 0...sub.leafCount do
+            emitLn s!"{dstExpr}.f{k + j} = {cvStr}.f{baseIdx + j};"
+          k := k + sub.leafCount
+          continue
       let xStr ← EmitToString.toEmitString x
       k ← emitUnboxUnpackObj sub xStr dstExpr k true 0
 
@@ -1807,8 +2537,9 @@ def emitLetDecl (decl : LetDecl .impure) : EmitM Unit := do
   if ctx.sroaKnownUnshared.contains decl.fvarId || ctx.sroaElidedBoxes.contains decl.fvarId then
     return ()
   if let some x := Uniqueness.exclusiveGuardTarget? decl then
-    -- A stack-held, scalar-replaced or unboxed value is no heap cell that another reference can hold.
-    unless ctx.stackLocals.contains x || ctx.sroaVarLookup.contains x || ctx.unboxVirtVars.contains x do
+    -- A stack-held, scalar-replaced, unboxed, value-type, or FixedArray value is no heap cell that another reference can hold.
+    unless ctx.stackLocals.contains x || ctx.sroaVarLookup.contains x || ctx.unboxVirtVars.contains x ||
+           ctx.vtPlan.virtVars.contains x || ctx.faPlan.arrayVars.contains x || ctx.faPlan.structGetVars.contains x do
       emit x; emit " = "; emitCApp1 "lean_ctor_ensure_exclusive" x; emitLn ";"
     return ()
   if ctx.unboxKnownShared.contains decl.fvarId then
@@ -1816,6 +2547,79 @@ def emitLetDecl (decl : LetDecl .impure) : EmitM Unit := do
   if ctx.unboxCalleePlan?.any (·.elidedLets.contains decl.fvarId) then
     return ()
   if ctx.unboxVirtVars.contains decl.fvarId && !ctx.unboxByCallId.contains decl.fvarId then
+    return ()
+  if let some (cName, _, leaves) := ctx.vtPlan.ctorInits[decl.fvarId]? then
+    emitAssignUnboxLeaves cName leaves
+    return ()
+  if ctx.vtPlan.virtVars.contains decl.fvarId then
+    return ()
+  if let some (cVar, leafIdx) := ctx.vtPlan.leafReads[decl.fvarId]? then
+    let cStr ← vtCVarToString cVar
+    emit decl.binderName; emit " = "; emit cStr; emit ".f"; emit leafIdx; emitLn ";"
+    return ()
+  if let some init := ctx.faPlan.inits[decl.fvarId]? then
+    let loopVar := s!"_fi_{init.arrName}"
+    emitLn s!"for (size_t {loopVar} = 0; {loopVar} < {init.len}U; {loopVar}++)"
+    withEmitBlock do
+      match init.initVal with
+      | .scalarVar x =>
+        emit s!"{init.arrName}[{loopVar}] = "; emit x; emitLn ";"
+      | .scalarLit bits ty =>
+        emitLn s!"{init.arrName}[{loopVar}] = {ty.formatLit bits};"
+      | .structLeaves vals =>
+        emitAssignUnboxLeaves s!"{init.arrName}[{loopVar}]" vals
+    return ()
+  if let some st := ctx.faPlan.sets[decl.fvarId]? then
+    let idxStr ← if st.idxIsU32 then EmitToString.toEmitString st.idxFv
+                 else do pure s!"lean_unbox({← EmitToString.toEmitString st.idxFv})"
+    match st.val with
+    | .scalarVar x =>
+      emit s!"{st.arrName}[{idxStr}] = "; emit x; emitLn ";"
+    | .scalarLit bits ty =>
+      emitLn s!"{st.arrName}[{idxStr}] = {ty.formatLit bits};"
+    | .structLeaves vals =>
+      emitAssignUnboxLeaves s!"{st.arrName}[{idxStr}]" vals
+    return ()
+  if let some gt := ctx.faPlan.scalarUnboxReads[decl.fvarId]? then
+    let idxStr ← if gt.idxIsU32 then EmitToString.toEmitString gt.idxFv
+                 else do pure s!"lean_unbox({← EmitToString.toEmitString gt.idxFv})"
+    let inBoundsCond ←
+      if gt.idxIsU32 then pure s!"{idxStr} < {gt.len}U"
+      else do pure s!"lean_is_scalar({← EmitToString.toEmitString gt.idxFv}) && {idxStr} < {gt.len}U"
+    match gt.defaultVal? with
+    | none =>
+      emit decl.binderName; emitLn s!" = {gt.arrName}[{idxStr}];"
+    | some (.scalarVar d) =>
+      let dStr ← EmitToString.toEmitString d
+      emit decl.binderName; emitLn s!" = ({inBoundsCond} ? {gt.arrName}[{idxStr}] : {dStr});"
+    | some (.scalarLit bits ty) =>
+      emit decl.binderName; emitLn s!" = ({inBoundsCond} ? {gt.arrName}[{idxStr}] : {ty.formatLit bits});"
+    | some (.structLeaves _) => unreachable!
+    return ()
+  if let some (gName, sh) := ctx.faPlan.structGetVars[decl.fvarId]? then
+    let some gt := ctx.faPlan.gets[decl.fvarId]? | unreachable!
+    let idxStr ← if gt.idxIsU32 then EmitToString.toEmitString gt.idxFv
+                 else do pure s!"lean_unbox({← EmitToString.toEmitString gt.idxFv})"
+    match gt.defaultVal? with
+    | none =>
+      emitLn s!"{sh.structName} {gName} = {gt.arrName}[{idxStr}];"
+    | some (.structLeaves vals) =>
+      let inBoundsCond ←
+        if gt.idxIsU32 then pure s!"{idxStr} < {gt.len}U"
+        else do pure s!"lean_is_scalar({← EmitToString.toEmitString gt.idxFv}) && {idxStr} < {gt.len}U"
+      emitLn s!"{sh.structName} {gName};"
+      emitLn s!"if ({inBoundsCond})"
+      withEmitBlock do
+        emitLn s!"{gName} = {gt.arrName}[{idxStr}];"
+      emitLn "else"
+      withEmitBlock do
+        emitAssignUnboxLeaves gName vals
+    | some _ => unreachable!
+    return ()
+  if let some (gName, leafIdx) := ctx.faPlan.structLeafReads[decl.fvarId]? then
+    emit decl.binderName; emitLn s!" = {gName}.f{leafIdx};"
+    return ()
+  if ctx.faPlan.arrayVars.contains decl.fvarId || ctx.faPlan.elidedLets.contains decl.fvarId then
     return ()
   if let some (varName, leafIdx) := ctx.unboxLeafReads[decl.fvarId]? then
     emit decl.binderName; emit " = "; emit varName; emit ".f"; emit leafIdx; emitLn ";"
@@ -1960,23 +2764,108 @@ where
     else
       emitCName f
 
+  emitPrepareUnboxCallArgs (sig : Signature .impure) (usig? : Option UnboxScalars.UnboxSig)
+      (args : Array (Arg .impure)) : EmitM (Array String) := do
+    let ctx ← read
+    let dTag ← EmitToString.toEmitString decl.binderName
+    let mut out : Array String := #[]
+    let mut tmpIdx : Nat := 0
+    for h : i in 0...args.size do
+      let p := sig.params[i]!
+      if p.type.isVoid then continue
+      let a := args[i]
+      match usig?.bind (fun s => s.paramShapes[i]?.join) with
+      | some pSh =>
+        match a with
+        | .fvar fv =>
+          if let some (cv, xSh, baseIdx, isRoot) := ctx.vtPlan.structRefs[fv]? then
+            if isRoot && xSh == pSh && baseIdx == 0 then
+              out := out.push (← vtCVarToString cv)
+              continue
+            else if xSh == pSh then
+              let cvStr ← vtCVarToString cv
+              let tn := s!"_ua_{dTag}_{tmpIdx}"
+              tmpIdx := tmpIdx + 1
+              emitLn s!"{pSh.structName} {tn};"
+              for j in 0...pSh.leafCount do
+                emitLn s!"{tn}.f{j} = {cvStr}.f{baseIdx + j};"
+              out := out.push tn
+              continue
+          let tn := s!"_ua_{dTag}_{tmpIdx}"
+          tmpIdx := tmpIdx + 1
+          let aStr ← EmitToString.toEmitString fv
+          emitLn s!"{pSh.structName} {tn};"
+          let _ ← emitUnboxUnpackObj pSh aStr tn 0 (!p.borrow) 0
+          out := out.push tn
+        | .erased =>
+          let tn := s!"_ua_{dTag}_{tmpIdx}"
+          tmpIdx := tmpIdx + 1
+          emitLn s!"{pSh.structName} {tn} = \{0};"
+          out := out.push tn
+      | none =>
+        out := out.push (← a.toCString)
+    return out
+
   emitFap (fn : Name) (args : Array (Arg .impure)) : EmitM Unit := do
     let ctx ← read
+    let env ← getEnv
+    let calleeUsig? := UnboxScalars.getUnboxSig? env fn
     if let some plan := ctx.unboxCalleePlan? then
       if let some fwdCallee := plan.forwardedCalls[decl.fvarId]? then
         let some sig ← getImpureSignature? fwdCallee | unreachable!
-        let (_, nonVoidArgs) :=
-          sig.params.zip args |>.filter (fun (p, _) => !p.type.isVoid) |>.unzip
-        withEmitAssignment do
-          emit (← toCName fwdCallee); emit "___unbox("; emitArgs nonVoidArgs; emit ")"
+        let fUsig? := UnboxScalars.getUnboxSig? env fwdCallee
+        if fUsig?.any (·.hasUnboxParams) then
+          let cArgs ← emitPrepareUnboxCallArgs sig fUsig? args
+          withEmitAssignment do
+            emit (← toCName fwdCallee); emit "___unbox("
+            for h : i in 0...cArgs.size do
+              if i > 0 then emit ", "
+              emit cArgs[i]
+            emit ")"
+        else
+          let (_, nonVoidArgs) :=
+            sig.params.zip args |>.filter (fun (p, _) => !p.type.isVoid) |>.unzip
+          withEmitAssignment do
+            emit (← toCName fwdCallee); emit "___unbox("; emitArgs nonVoidArgs; emit ")"
         return ()
     if let some (varName, ucall) := ctx.unboxByCallId[decl.fvarId]? then
       let some sig ← getImpureSignature? ucall.calleeName | unreachable!
-      let (_, nonVoidArgs) :=
-        sig.params.zip args |>.filter (fun (p, _) => !p.type.isVoid) |>.unzip
-      emit varName; emit " = "; emit (← toCName ucall.calleeName); emit "___unbox("
-      emitArgs nonVoidArgs; emitLn ");"
+      let uUsig? := UnboxScalars.getUnboxSig? env ucall.calleeName
+      if uUsig?.any (·.hasUnboxParams) then
+        let cArgs ← emitPrepareUnboxCallArgs sig uUsig? args
+        emit varName; emit " = "; emit (← toCName ucall.calleeName); emit "___unbox("
+        for h : i in 0...cArgs.size do
+          if i > 0 then emit ", "
+          emit cArgs[i]
+        emitLn ");"
+      else
+        let (_, nonVoidArgs) :=
+          sig.params.zip args |>.filter (fun (p, _) => !p.type.isVoid) |>.unzip
+        emit varName; emit " = "; emit (← toCName ucall.calleeName); emit "___unbox("
+        emitArgs nonVoidArgs; emitLn ");"
       return ()
+    if let some usig := calleeUsig? then
+      if usig.hasUnboxParams then
+        let some sig ← getImpureSignature? fn | unreachable!
+        let cArgs ← emitPrepareUnboxCallArgs sig (some usig) args
+        match usig.retShape? with
+        | none =>
+          withEmitAssignment do
+            emit (← toCName fn); emit "___unbox("
+            for h : i in 0...cArgs.size do
+              if i > 0 then emit ", "
+              emit cArgs[i]
+            emit ")"
+        | some retShape =>
+          let dTag ← EmitToString.toEmitString decl.binderName
+          let tn := s!"_ur_esc_{dTag}"
+          emit retShape.structName; emit " "; emit tn; emit " = "; emit (← toCName fn); emit "___unbox("
+          for h : i in 0...cArgs.size do
+            if i > 0 then emit ", "
+            emit cArgs[i]
+          emitLn ");"
+          let _ ← emitUnboxPackAlloc retShape tn dTag
+        return ()
     if let some callee := ctx.sroaRetTailForward[decl.fvarId]? then
       let some sig ← getImpureSignature? callee | unreachable!
       let ps := sig.params
@@ -2236,6 +3125,18 @@ partial def emitSecretCtorWipeExpr (vExpr : String) (cw : SecretCtorWipe) (alrea
       (ctorScalarSizeExpression info.usize info.ssize)
     emitLn ";"
 
+partial def emitContainerCtorWipeExpr (vExpr : String) (cw : SecretCtorWipe) : EmitM Unit := do
+  for (slotIdx, childTypeName, leafChildInfo?) in cw.secretChildren do
+    match leafChildInfo? with
+    | some childInfo =>
+      emit "lean_wipe_release_ctor(lean_ctor_get("; emit vExpr; emit ", "; emit slotIdx; emit "), "
+      emit childInfo.size; emit ", "
+      emit (ctorScalarSizeExpression childInfo.usize childInfo.ssize); emitLn ");"
+    | none =>
+      let helper ← ensureSecretWipeHelper childTypeName
+      emit helper; emit "(lean_ctor_get("; emit vExpr; emit ", "; emit slotIdx; emitLn "));"
+    emit "lean_ctor_set("; emit vExpr; emit ", "; emit slotIdx; emitLn ", lean_box(0));"
+
 partial def emitSecretWipeExpr (vExpr : String) (wipeInfo : SecretWipeInfo) (alreadyReleasedObjs : Bool) :
     EmitM Unit := do
   match wipeInfo with
@@ -2255,6 +3156,56 @@ partial def emitSecretWipeExpr (vExpr : String) (wipeInfo : SecretWipeInfo) (alr
       withEmitBlock emitSwitch
     else
       emitSwitch
+  | .container hasScalar refCtors =>
+    if alreadyReleasedObjs then
+      emitLn s!"lean_del_object({vExpr});"
+    else
+      let emitBody : EmitM Unit := do
+        emitLn s!"if (lean_is_exclusive({vExpr}))"
+        withEmitBlock do
+          if refCtors.size == 1 then
+            let cw := refCtors[0]!
+            emitLn s!"if (lean_obj_tag({vExpr}) == {cw.info.cidx})"
+            withEmitBlock do
+              emitContainerCtorWipeExpr vExpr cw
+          else
+            emitLn s!"switch(lean_obj_tag({vExpr}))"
+            withEmitBlock do
+              for cw in refCtors do
+                emitLn s!"case {cw.info.cidx}:"
+                emitContainerCtorWipeExpr vExpr cw
+                emitLn "break;"
+              emitLn "default: break;"
+          emitLn s!"lean_dec_ref({vExpr});"
+        emitLn "else"
+        withEmitBlock do
+          emitLn s!"lean_dec_ref({vExpr});"
+      if hasScalar then
+        emitLn s!"if (!lean_is_scalar({vExpr}))"
+        withEmitBlock emitBody
+      else
+        emitBody
+  | .array elemTypeName leafElemInfo? =>
+    if alreadyReleasedObjs then
+      emitLn s!"lean_del_object({vExpr});"
+    else
+      emitLn s!"if (lean_is_exclusive({vExpr}))"
+      withEmitBlock do
+        emitLn s!"lean_object** _wa = lean_array_cptr({vExpr});"
+        emitLn s!"size_t _wn = lean_array_size({vExpr});"
+        emitLn "for (size_t _wi = 0; _wi < _wn; _wi++)"
+        withEmitBlock do
+          match leafElemInfo? with
+          | some childInfo =>
+            emitLn s!"lean_wipe_release_ctor(_wa[_wi], {childInfo.size}, {ctorScalarSizeExpression childInfo.usize childInfo.ssize});"
+          | none =>
+            let helper ← ensureSecretWipeHelper elemTypeName
+            emitLn s!"{helper}(_wa[_wi]);"
+          emitLn "_wa[_wi] = lean_box(0);"
+        emitLn s!"lean_dec_ref({vExpr});"
+      emitLn "else"
+      withEmitBlock do
+        emitLn s!"lean_dec_ref({vExpr});"
 
 partial def ensureSecretWipeHelper (typeName : Name) : EmitM String := do
   if let some existing := (← get).secretWipeHelperNames[typeName]? then
@@ -2295,6 +3246,8 @@ partial def ensureSecretWipeHelper (typeName : Name) : EmitM String := do
       emitLn "else"
       withEmitBlock do
         emitLn "lean_dec_ref(_o);"
+    | some (.container ..) | some (.array ..) =>
+      emitLn "lean_dec(_o);"
   let defCode := (← get).buf
   modify fun s => {
     s with
@@ -2349,7 +3302,7 @@ partial def emitBasicBlock (code : Code .impure) : EmitM Unit := do
 where
   emitInc (fvarId : FVarId) (n : Nat) (check : Bool) : EmitM Unit := do
     let ctx ← read
-    if ctx.sroaElidedIncs.contains fvarId || ctx.unboxVirtVars.contains fvarId then
+    if ctx.sroaElidedIncs.contains fvarId || ctx.unboxVirtVars.contains fvarId || ctx.vtPlan.virtVars.contains fvarId || ctx.faPlan.arrayVars.contains fvarId || ctx.faPlan.elidedLets.contains fvarId || ctx.faPlan.structGetVars.contains fvarId then
       return ()
     if let some (accExpr, isPtr, shape, path) := ctx.sroaVarLookup[fvarId]? then
       match shape.subShape? path with
@@ -2387,7 +3340,9 @@ where
       | some (.single cw) => cw.secretChildren
       | some (.multi _ _ refCtors) =>
         (refCtors.find? (·.info.name == sl.ctorInfo.name)).map (·.secretChildren) |>.getD #[]
-      | none => #[]
+      | some (.container _ refCtors) =>
+        (refCtors.find? (·.info.name == sl.ctorInfo.name)).map (·.secretChildren) |>.getD #[]
+      | some (.array ..) | none => #[]
     let mut handledSlots : Array Nat := #[]
     for (slotIdx, childTypeName, leafChildInfo?) in secretKids do
       handledSlots := handledSlots.push slotIdx
@@ -2416,7 +3371,7 @@ where
     -- Anything else is unsupported at the moment
     assert! n == 1
     let ctx ← read
-    if ctx.sroaElidedDecs.contains fvarId || ctx.unboxVirtVars.contains fvarId then
+    if ctx.sroaElidedDecs.contains fvarId || ctx.unboxVirtVars.contains fvarId || ctx.vtPlan.virtVars.contains fvarId || ctx.faPlan.arrayVars.contains fvarId || ctx.faPlan.elidedLets.contains fvarId || ctx.faPlan.structGetVars.contains fvarId then
       return ()
     if let some (accExpr, isPtr, shape, path) := ctx.sroaVarLookup[fvarId]? then
       match shape.subShape? path with
@@ -2458,7 +3413,7 @@ where
 
   emitDel (fvarId : FVarId) (nextIsReturn : Bool := false) : EmitM Unit := do
     let ctx ← read
-    if ctx.unboxVirtVars.contains fvarId || ctx.unboxKnownErased.contains fvarId then
+    if ctx.unboxVirtVars.contains fvarId || ctx.unboxKnownErased.contains fvarId || ctx.vtPlan.virtVars.contains fvarId || ctx.faPlan.arrayVars.contains fvarId || ctx.faPlan.elidedLets.contains fvarId || ctx.faPlan.structGetVars.contains fvarId then
       return ()
     if let some sl := ctx.stackLocals[fvarId]? then
       let env ← getEnv
@@ -2510,13 +3465,13 @@ where
     emitLn ";"
 
   emitUset (fvarId : FVarId) (i : Nat) (y : FVarId) : EmitM Unit := do
-    if (← read).unboxCalleePlan?.any (·.elidedScalarWrites.contains fvarId) then
+    if (← read).unboxCalleePlan?.any (·.elidedScalarWrites.contains fvarId) || (← read).vtPlan.elidedScalarWrites.contains fvarId || (← read).faPlan.elidedScalarWrites.contains fvarId then
       return ()
     emitCApp3 "lean_ctor_set_usize" fvarId i y
     emitLn ";"
 
   emitSset (fvarId : FVarId) (i : Nat) (offset : Nat) (y : FVarId) (ty : Expr) : EmitM Unit := do
-    if (← read).unboxCalleePlan?.any (·.elidedScalarWrites.contains fvarId) then
+    if (← read).unboxCalleePlan?.any (·.elidedScalarWrites.contains fvarId) || (← read).vtPlan.elidedScalarWrites.contains fvarId || (← read).faPlan.elidedScalarWrites.contains fvarId then
       return ()
     emitCApp3 ty.ssetOpName fvarId (offsetExpression i offset) y
     emitLn ";"
@@ -2614,7 +3569,7 @@ where
       throwError "invalid jump"
     let ctx ← read
     for arg in args, p in ps do
-      if ctx.sroaKnownUnshared.contains p.fvarId || ctx.unboxKnownShared.contains p.fvarId then
+      if ctx.sroaKnownUnshared.contains p.fvarId || ctx.unboxKnownShared.contains p.fvarId || ctx.faPlan.arrayVars.contains p.fvarId then
         continue
       else if let some plan := ctx.unboxCalleePlan? then
         if plan.unboxedJpParams.contains p.fvarId then
@@ -2751,6 +3706,7 @@ def wipeInfoMinBytes (w : SecretWipeInfo) (alreadyReleasedObjs : Bool) : Nat :=
     else
       refCtors.foldl (init := ctorWipePayloadBytes refCtors[0]! alreadyReleasedObjs) fun acc cw =>
         Nat.min acc (ctorWipePayloadBytes cw alreadyReleasedObjs)
+  | .container .. | .array .. => 0
 
 def minOptNat : Option Nat → Option Nat → Option Nat
   | none, b => b
@@ -2988,8 +3944,135 @@ def buildSecretManifestSpecs (decl : Decl .impure) (baseName : String)
   else
     return #[{ symbol := baseName, secretRegs, pubRegs, objShapes, expectWipeBytes, expectStackWipeBytes, retIsObjPtr }]
 
+/--
+Checks whether a call target `fn` is permitted inside a `@[zero_alloc]` declaration:
+1. compile-time static ground constants (`isSimpleGroundDecl`),
+2. any `@[zero_alloc]` declaration (including its compiler-made `_redArg`/`_impl`/`_scalar`/
+   `_at_<owner>.spec_` helpers and `@[zero_alloc]` user `@[extern]`/`opaque` declarations), or
+3. audited non-allocating primitives in `Lean.zeroAllocPrimitiveAllowlist`.
+
+Lazily initialized closed terms (`isClosedTermName` / `lean_obj_once`) are NOT permitted.
+-/
+def isZeroAllocCalleeAllowed (env : Environment) (fn : Name) : Bool :=
+  isSimpleGroundDecl env fn ||
+  (zeroAllocOwner? env fn).isSome ||
+  isZeroAllocAllowedPrimitive env fn
+
+/--
+Structural, transitive, deny-by-default audit for `@[zero_alloc]` over the lowered `Code .impure`
+together with the active emission plans (`stackLocals`, `sroa*`, `unbox*`, `vtPlan`, `faPlan`).
+Replaces the former C text scan.
+-/
+partial def auditZeroAllocIR (decl : Decl .impure) (cFnName : String) (code : Code .impure) : EmitM Unit := do
+  let env ← getEnv
+  let some owner := zeroAllocOwner? env decl.name | return ()
+  if isBoxedName decl.name || isSimpleGroundDecl env decl.name || isClosedTermName env decl.name then
+    return ()
+  let ctx ← read
+  let checkBoxIsTagged (ty : Expr) : Bool :=
+    ty != ImpureType.usize && ty != ImpureType.uint32 && ty != ImpureType.uint64 &&
+    ty != ImpureType.float && ty != ImpureType.float32
+  let isLetElided (ld : LetDecl .impure) : Bool :=
+    ctx.sroaKnownUnshared.contains ld.fvarId ||
+    ctx.sroaElidedBoxes.contains ld.fvarId ||
+    ctx.sroaVarLookup.contains ld.fvarId ||
+    ctx.unboxKnownShared.contains ld.fvarId ||
+    ctx.unboxCalleePlan?.any (·.elidedLets.contains ld.fvarId) ||
+    ctx.unboxVirtVars.contains ld.fvarId ||
+    ctx.unboxLeafReads.contains ld.fvarId ||
+    ctx.unboxKnownErased.contains ld.fvarId ||
+    ctx.unboxOptionTags.contains ld.fvarId ||
+    ctx.vtPlan.ctorInits.contains ld.fvarId ||
+    ctx.vtPlan.virtVars.contains ld.fvarId ||
+    ctx.vtPlan.leafReads.contains ld.fvarId ||
+    ctx.faPlan.inits.contains ld.fvarId ||
+    ctx.faPlan.sets.contains ld.fvarId ||
+    ctx.faPlan.gets.contains ld.fvarId ||
+    ctx.faPlan.scalarUnboxReads.contains ld.fvarId ||
+    ctx.faPlan.structGetVars.contains ld.fvarId ||
+    ctx.faPlan.structLeafReads.contains ld.fvarId ||
+    ctx.faPlan.arrayVars.contains ld.fvarId ||
+    ctx.faPlan.elidedLets.contains ld.fvarId
+  let isCallElided (ld : LetDecl .impure) : Bool :=
+    ctx.sroaByCallId.contains ld.fvarId ||
+    ctx.retSroaByCallId.contains ld.fvarId ||
+    ctx.unboxByCallId.contains ld.fvarId
+  let rec walk (c : Code .impure) (vs : Array String) : Array String :=
+    if vs.size >= 8 then vs
+    else match c with
+    | .let ld k =>
+      let vs :=
+        if let some x := Uniqueness.exclusiveGuardTarget? ld then
+          if ctx.stackLocals.contains x || ctx.sroaVarLookup.contains x || ctx.unboxVirtVars.contains x ||
+             ctx.vtPlan.virtVars.contains x || ctx.faPlan.arrayVars.contains x || ctx.faPlan.structGetVars.contains x then
+            vs
+          else
+            vs.push s!"un-elided `lean_ctor_ensure_exclusive` guard on `{x.name}`"
+        else if isCallElided ld then
+          match ld.value with
+          | .fap fn _ =>
+            if !isZeroAllocCalleeAllowed env fn then
+              vs.push s!"calls non-`@[zero_alloc]` function `{fn}`"
+            else vs
+          | _ => vs
+        else if isLetElided ld then
+          vs
+        else
+          match ld.value with
+          | .ctor info _ =>
+            if info.isScalar || ctx.stackLocals.contains ld.fvarId then vs
+            else vs.push s!"heap constructor allocation `{info.name}` (`size={info.size}`, `usize={info.usize}`, `ssize={info.ssize}`)"
+          | .reuse resetFv info _ _ =>
+            if ctx.stackLocals.contains ld.fvarId ||
+               (ctx.canElideUniqueChecks && ctx.uniqueResetTokens.contains resetFv) then vs
+            else vs.push s!"`reuse` allocation for `{info.name}` (fallback path allocates)"
+          | .box bty _ =>
+            if checkBoxIsTagged bty then vs
+            else vs.push s!"heap-boxed scalar `{bty.boxOpName}`"
+          | .pap fn _ =>
+            vs.push s!"closure allocation (`pap {fn}`)"
+          | .fvar _ _ =>
+            vs.push s!"indirect closure application (`lean_apply_*`)"
+          | .fap fn _ =>
+            if !isZeroAllocCalleeAllowed env fn then
+              vs.push s!"calls non-`@[zero_alloc]` function `{fn}`"
+            else
+              let isForwarded :=
+                fn == decl.name ||
+                ctx.unboxCalleePlan?.any (·.forwardedCalls.contains ld.fvarId)
+              let callsPackingWrapper :=
+                !isForwarded &&
+                ((UnboxScalars.getUnboxReturnShape? env fn).isSome ||
+                 (UnboxScalars.getUnboxSig? env fn).any (·.retShape?.isSome) ||
+                 (ctx.localLoopPlans[fn]?.any (·.2.returnsAcc)) ||
+                 ctx.localRetPlans.contains fn)
+              if callsPackingWrapper then
+                vs.push s!"calls heap-packing wrapper of `{fn}` (return value is not consumed unboxed)"
+              else vs
+          | .lit (.nat n) =>
+            if n >= (1 <<< 63) then vs.push s!"big `Nat` literal allocation (`{n}`)" else vs
+          | .lit (.str _) =>
+            vs.push "string literal allocation"
+          | .oproj .. | .uproj .. | .sproj .. | .unbox .. | .reset .. | .isShared .. | .lit _ | .erased => vs
+      walk k vs
+    | .jp jd k =>
+      walk k (walk jd.value vs)
+    | .cases cs =>
+      cs.alts.foldl (init := vs) fun acc alt => walk alt.getCode acc
+    | .inc _ _ _ _ k | .dec _ _ _ _ _ k | .del _ k | .oset _ _ _ k | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k =>
+      walk k vs
+    | .jmp .. | .return .. | .unreach .. => vs
+  let violations := walk code #[]
+  if !violations.isEmpty then
+    let details := String.intercalate "\n  " violations.toList
+    throwError m!"@[zero_alloc] violation in `{cFnName}` (owned by `{owner}`):\n  {details}"
+
 def emitDecl (decl : Decl .impure) : EmitM Unit := do
   let env ← getEnv
+  if hasZeroAllocAttribute env decl.name then
+    if let some impl := getImplementedBy? env decl.name then
+      if !hasZeroAllocAttribute env impl then
+        throwError m!"@[zero_alloc] violation on `{decl.name}`: `@[implemented_by {impl}]` target `{impl}` is not tagged `@[zero_alloc]`"
   if hasInitAttr env decl.name || isSimpleGroundDecl env decl.name then
     return ()
   match decl.value with
@@ -3203,6 +4286,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
             unboxKnownErased
             unboxOptionTags
         }) do
+          auditZeroAllocIR decl sroaFnName code
           emitCode code
       -- 2. Emit exported ABI wrapper `LEAN_EXPORT <ret> <baseName>(...)`
       emit "LEAN_EXPORT "; emit decl.type.toCType; emit " "; emit baseName
@@ -3230,78 +4314,205 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
           emitLn "return _sroa_ret;"
       return ()
 
-    if compiler.unboxScalars.get opts && !isSecret && scrubBytes?.isNone && !isBoxedName decl.name then
-      if let some shape := UnboxScalars.getUnboxReturnShape? env decl.name then
-        let mut stackLocalOrder := collectStackLocals code
-        let mut stackLocals := stackLocalOrder.foldl (init := ({} : Std.HashMap FVarId StackLocalInfo))
-          fun acc sl => acc.insert sl.fvarId sl
-        let mut sroaVarLookup : Std.HashMap FVarId (String × Bool × StackAlloc.LoopAccShape × Array Nat) := {}
-        let mut sroaElidedBoxes : Std.HashMap FVarId FVarId := {}
-        let mut sroaKnownUnshared : FVarIdSet := {}
-        let mut sroaElidedIncs : FVarIdSet := {}
-        let mut sroaElidedDecs : FVarIdSet := {}
-        let mut sroaByCallId : Std.HashMap FVarId (Nat × String × StackAlloc.CallerSroaCall) := {}
-        let mut retSroaByCallId : Std.HashMap FVarId (Nat × String × StackAlloc.CallerReturnSroaCall) := {}
-        let mut callerSroaDecls : Array (String × String) := #[]
-        let ctxRead ← read
-        let planOnlyMap : Std.HashMap Name StackAlloc.LoopAccPlan :=
-          ctxRead.localLoopPlans.fold (init := {}) fun acc k (_, p) => acc.insert k p
-        let callerCalls ← StackAlloc.analyzeCallerSroaCalls planOnlyMap decl
-        for h : idx in 0...callerCalls.size do
-          let sc := callerCalls[idx]
-          if let some (sName, _) := ctxRead.localLoopPlans[sc.calleeName]? then
-            let varName := s!"_sroa_c_{idx}"
-            callerSroaDecls := callerSroaDecls.push (sName, varName)
-            sroaByCallId := sroaByCallId.insert sc.callLetId (idx, sName, sc)
-            for (fv, path) in sc.elidedInitNodes do
-              sroaVarLookup := sroaVarLookup.insert fv (varName, false, sc.plan.shape, path)
-            for (bx, val) in sc.elidedInitBoxes do
-              sroaElidedBoxes := sroaElidedBoxes.insert bx val
-            for (fv, path) in sc.resPaths do
-              sroaVarLookup := sroaVarLookup.insert fv (varName, false, sc.plan.shape, path)
-        let retPlanMap : Std.HashMap Name StackAlloc.ReturnSroaPlan :=
-          ctxRead.localRetPlans.fold (init := {}) fun acc k (_, p) => acc.insert k p
-        let rawRetCalls ← StackAlloc.analyzeCallerReturnSroaCalls retPlanMap {} decl
-        for rc in rawRetCalls do
-          let mut overlaps := sroaVarLookup.contains rc.callLetId || sroaElidedBoxes.contains rc.callLetId || sroaByCallId.contains rc.callLetId
-          for (fv, _) in rc.resPaths do
-            if sroaVarLookup.contains fv || sroaElidedBoxes.contains fv then
-              overlaps := true
-          if !overlaps then
-            if let some (sName, _) := ctxRead.localRetPlans[rc.calleeName]? then
-              let idx := callerSroaDecls.size
-              let varName := s!"_sroa_r_{idx}"
+    if !isSecret && scrubBytes?.isNone && !isBoxedName decl.name then
+      let usig? := UnboxScalars.getUnboxSig? env decl.name <|>
+        (UnboxScalars.getUnboxReturnShape? env decl.name).map fun s => { retShape? := some s }
+      let emitParamListWithShapes (pShapes : Array (Option UnboxScalars.UnboxReturnShape)) : EmitM Unit := do
+        emit "("
+        let mut emitted := false
+        for h : i in 0...ps.size do
+          let p := ps[i]
+          if !p.type.isVoid then
+            if emitted then emit ", "
+            let pCTy := match pShapes[i]?.join with
+              | some pSh => pSh.structName
+              | none => p.type.toCType
+            emit pCTy; emit " "; emit p.binderName
+            emitted := true
+        emit ")"
+      let emitCallWrapperArgsWithUnpack (pShapes : Array (Option UnboxScalars.UnboxReturnShape)) : EmitM (Array String) := do
+        let mut out : Array String := #[]
+        for h : i in 0...ps.size do
+          let p := ps[i]
+          if !p.type.isVoid then
+            match pShapes[i]?.join with
+            | some pSh =>
+              let pStr ← EmitToString.toEmitString p.binderName
+              let tn := s!"_up_{i}"
+              emitLn s!"{pSh.structName} {tn};"
+              let _ ← emitUnboxUnpackObj pSh pStr tn 0 (!p.borrow) 0
+              out := out.push tn
+            | none =>
+              out := out.push (← EmitToString.toEmitString p.binderName)
+        return out
+      if let some usig := usig? then
+        if let some shape := usig.retShape? then
+          let mut stackLocalOrder := collectStackLocals code
+          let mut stackLocals := stackLocalOrder.foldl (init := ({} : Std.HashMap FVarId StackLocalInfo))
+            fun acc sl => acc.insert sl.fvarId sl
+          let mut sroaVarLookup : Std.HashMap FVarId (String × Bool × StackAlloc.LoopAccShape × Array Nat) := {}
+          let mut sroaElidedBoxes : Std.HashMap FVarId FVarId := {}
+          let mut sroaKnownUnshared : FVarIdSet := {}
+          let mut sroaElidedIncs : FVarIdSet := {}
+          let mut sroaElidedDecs : FVarIdSet := {}
+          let mut sroaByCallId : Std.HashMap FVarId (Nat × String × StackAlloc.CallerSroaCall) := {}
+          let mut retSroaByCallId : Std.HashMap FVarId (Nat × String × StackAlloc.CallerReturnSroaCall) := {}
+          let mut callerSroaDecls : Array (String × String) := #[]
+          let ctxRead ← read
+          let planOnlyMap : Std.HashMap Name StackAlloc.LoopAccPlan :=
+            ctxRead.localLoopPlans.fold (init := {}) fun acc k (_, p) => acc.insert k p
+          let callerCalls ← StackAlloc.analyzeCallerSroaCalls planOnlyMap decl
+          for h : idx in 0...callerCalls.size do
+            let sc := callerCalls[idx]
+            if let some (sName, _) := ctxRead.localLoopPlans[sc.calleeName]? then
+              let varName := s!"_sroa_c_{idx}"
               callerSroaDecls := callerSroaDecls.push (sName, varName)
-              retSroaByCallId := retSroaByCallId.insert rc.callLetId (idx, sName, rc)
-              for (fv, path) in rc.resPaths do
-                sroaVarLookup := sroaVarLookup.insert fv (varName, false, rc.plan.shape, path)
-        let mut sroaSkipIds : FVarIdSet := {}
-        for (fv, _) in sroaVarLookup do sroaSkipIds := sroaSkipIds.insert fv
-        for (fv, _) in sroaByCallId do sroaSkipIds := sroaSkipIds.insert fv
-        for (fv, _) in retSroaByCallId do sroaSkipIds := sroaSkipIds.insert fv
-        if let some uplan := UnboxScalars.buildCalleePlan env decl shape sroaSkipIds then
+              sroaByCallId := sroaByCallId.insert sc.callLetId (idx, sName, sc)
+              for (fv, path) in sc.elidedInitNodes do
+                sroaVarLookup := sroaVarLookup.insert fv (varName, false, sc.plan.shape, path)
+              for (bx, val) in sc.elidedInitBoxes do
+                sroaElidedBoxes := sroaElidedBoxes.insert bx val
+              for (fv, path) in sc.resPaths do
+                sroaVarLookup := sroaVarLookup.insert fv (varName, false, sc.plan.shape, path)
+          let retPlanMap : Std.HashMap Name StackAlloc.ReturnSroaPlan :=
+            ctxRead.localRetPlans.fold (init := {}) fun acc k (_, p) => acc.insert k p
+          let rawRetCalls ← StackAlloc.analyzeCallerReturnSroaCalls retPlanMap {} decl
+          for rc in rawRetCalls do
+            let mut overlaps := sroaVarLookup.contains rc.callLetId || sroaElidedBoxes.contains rc.callLetId || sroaByCallId.contains rc.callLetId
+            for (fv, _) in rc.resPaths do
+              if sroaVarLookup.contains fv || sroaElidedBoxes.contains fv then
+                overlaps := true
+            if !overlaps then
+              if let some (sName, _) := ctxRead.localRetPlans[rc.calleeName]? then
+                let idx := callerSroaDecls.size
+                let varName := s!"_sroa_r_{idx}"
+                callerSroaDecls := callerSroaDecls.push (sName, varName)
+                retSroaByCallId := retSroaByCallId.insert rc.callLetId (idx, sName, rc)
+                for (fv, path) in rc.resPaths do
+                  sroaVarLookup := sroaVarLookup.insert fv (varName, false, rc.plan.shape, path)
+          let mut sroaSkipIds : FVarIdSet := {}
+          for (fv, _) in sroaVarLookup do sroaSkipIds := sroaSkipIds.insert fv
+          for (fv, _) in sroaByCallId do sroaSkipIds := sroaSkipIds.insert fv
+          for (fv, _) in retSroaByCallId do sroaSkipIds := sroaSkipIds.insert fv
+          let uplan? :=
+            match UnboxScalars.buildCalleePlan env decl shape sroaSkipIds with
+            | some p => some (p, sroaSkipIds, false)
+            | none =>
+              (UnboxScalars.buildCalleePlan env decl shape {}).map (·, {}, true)
+          if let some (uplan, effSkipIds, clearedSroa) := uplan? then
+            if clearedSroa then
+              sroaVarLookup := {}
+              sroaElidedBoxes := {}
+              sroaByCallId := {}
+              retSroaByCallId := {}
+              callerSroaDecls := #[]
+            let vtPlan := UnboxScalars.analyzeValueTypeLowering env decl usig.paramShapes effSkipIds
+            let faPlan := analyzeFixedArrays env (← read).localDecls decl
+            for sh in vtPlan.usedShapes do
+              emitUnboxStructTypedef sh
+            for sh in faPlan.usedShapes do
+              emitUnboxStructTypedef sh
+            let unboxFnName := baseName ++ "___unbox"
+            let structName := shape.structName
+            let (callerUnboxDecls, unboxByCallId, unboxVirtVars, unboxLeafReads, unboxKnownShared, unboxKnownErased, unboxOptionTags) :=
+              packCallerUnbox uplan.callerCalls
+            if StackAlloc.hasStrictSelfTailCallsOnly decl.name decl.params.size code then
+              let extraLoopStack ← StackAlloc.collectTailLoopStackLocalCtors decl
+              if !extraLoopStack.isEmpty then
+                let bNames := collectBinderNamesMap code
+                for (fv, info) in extraLoopStack do
+                  if !stackLocals.contains fv && !sroaVarLookup.contains fv && !sroaElidedBoxes.contains fv && !uplan.elidedLets.contains fv && !unboxVirtVars.contains fv && !vtPlan.virtVars.contains fv && !faPlan.arrayVars.contains fv then
+                    let bn := bNames.getD fv `stack_loop
+                    let sl : StackLocalInfo := { fvarId := fv, binderName := bn, ctorInfo := info }
+                    stackLocals := stackLocals.insert fv sl
+                    stackLocalOrder := stackLocalOrder.push sl
+            -- 1. Emit `LEAN_EXPORT <structName> <baseName>___unbox(...)`
+            emit "LEAN_EXPORT "; emit structName; emit " "; emit unboxFnName
+            emitParamListWithShapes usig.paramShapes
+            withEmitBlock do
+              for (sName, varName) in callerSroaDecls do
+                emitLn s!"{sName} {varName};"
+              for (sName, varName) in callerUnboxDecls do
+                emitLn s!"{sName} {varName};"
+              for (sName, varName) in vtPlan.locals do
+                emitLn s!"{sName} {varName};"
+              for (elemCTy, arrName, arrLen) in faPlan.decls do
+                emitLn s!"{elemCTy} {arrName}[{arrLen}];"
+              for sl in stackLocalOrder do
+                let sname ← stackStorageName sl.binderName
+                let numPtrWords := sl.ctorInfo.size + sl.ctorInfo.usize
+                emitLn s!"LEAN_STACK_CTOR({sname}, {numPtrWords}, {sl.ctorInfo.ssize});"
+              emitLn "_start:"
+              withReader (fun ctx => {
+                ctx with
+                  currFn := decl.name
+                  currParams := ps
+                  secretWipeMap := wipeMap
+                  stackLocals
+                  stackLocalOrder
+                  wipeSecretFrame := false
+                  canElideUniqueChecks
+                  uniqueMutSites
+                  uniqueResetTokens
+                  sroaVarLookup
+                  sroaElidedBoxes
+                  sroaKnownUnshared
+                  sroaElidedIncs
+                  sroaElidedDecs
+                  sroaByCallId
+                  retSroaByCallId
+                  currLetValues
+                  activeSroaAccIdx? := none
+                  activeSroaReturnsAcc := false
+                  unboxCalleePlan? := some uplan
+                  unboxByCallId
+                  unboxVirtVars
+                  unboxLeafReads
+                  unboxKnownShared
+                  unboxKnownErased
+                  unboxOptionTags
+                  vtPlan
+                  faPlan
+              }) do
+                auditZeroAllocIR decl unboxFnName code
+                emitCode code
+            -- 2. Emit thin exported ABI wrapper `LEAN_EXPORT lean_object* <baseName>(...)`
+            emit "LEAN_EXPORT "; emit decl.type.toCType; emit " "; emit baseName
+            emitParamList
+            withEmitBlock do
+              let wArgs ← emitCallWrapperArgsWithUnpack usig.paramShapes
+              emit structName; emit " _ur_res = "; emit unboxFnName; emit "("
+              for h : i in 0...wArgs.size do
+                if i > 0 then emit ", "
+                emit wArgs[i]
+              emitLn ");"
+              emitLn "lean_object* _res;"
+              emitUnboxPackAlloc shape "_ur_res" "_res"
+              emitLn "return _res;"
+            return ()
+        else if usig.hasUnboxParams then
+          let vtPlan := UnboxScalars.analyzeValueTypeLowering env decl usig.paramShapes
+          let faPlan := analyzeFixedArrays env (← read).localDecls decl
+          for sh in vtPlan.usedShapes do
+            emitUnboxStructTypedef sh
+          for sh in faPlan.usedShapes do
+            emitUnboxStructTypedef sh
           let unboxFnName := baseName ++ "___unbox"
-          let structName := shape.structName
           let (callerUnboxDecls, unboxByCallId, unboxVirtVars, unboxLeafReads, unboxKnownShared, unboxKnownErased, unboxOptionTags) :=
-            packCallerUnbox uplan.callerCalls
-          if StackAlloc.hasStrictSelfTailCallsOnly decl.name decl.params.size code then
-            let extraLoopStack ← StackAlloc.collectTailLoopStackLocalCtors decl
-            if !extraLoopStack.isEmpty then
-              let bNames := collectBinderNamesMap code
-              for (fv, info) in extraLoopStack do
-                if !stackLocals.contains fv && !sroaVarLookup.contains fv && !sroaElidedBoxes.contains fv && !uplan.elidedLets.contains fv && !unboxVirtVars.contains fv then
-                  let bn := bNames.getD fv `stack_loop
-                  let sl : StackLocalInfo := { fvarId := fv, binderName := bn, ctorInfo := info }
-                  stackLocals := stackLocals.insert fv sl
-                  stackLocalOrder := stackLocalOrder.push sl
-          -- 1. Emit `LEAN_EXPORT <structName> <baseName>___unbox(...)`
-          emit "LEAN_EXPORT "; emit structName; emit " "; emit unboxFnName
-          emitParamList
+            computeCallerUnbox {}
+          let mut stackLocalOrder := collectStackLocals code
+          let mut stackLocals := stackLocalOrder.foldl (init := ({} : Std.HashMap FVarId StackLocalInfo))
+            fun acc sl => acc.insert sl.fvarId sl
+          -- 1. Emit `LEAN_EXPORT <retCType> <baseName>___unbox(<unboxed params>)`
+          emit "LEAN_EXPORT "; emit decl.type.toCType; emit " "; emit unboxFnName
+          emitParamListWithShapes usig.paramShapes
           withEmitBlock do
-            for (sName, varName) in callerSroaDecls do
-              emitLn s!"{sName} {varName};"
             for (sName, varName) in callerUnboxDecls do
               emitLn s!"{sName} {varName};"
+            for (sName, varName) in vtPlan.locals do
+              emitLn s!"{sName} {varName};"
+            for (elemCTy, arrName, arrLen) in faPlan.decls do
+              emitLn s!"{elemCTy} {arrName}[{arrLen}];"
             for sl in stackLocalOrder do
               let sname ← stackStorageName sl.binderName
               let numPtrWords := sl.ctorInfo.size + sl.ctorInfo.usize
@@ -3318,36 +4529,31 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
                 canElideUniqueChecks
                 uniqueMutSites
                 uniqueResetTokens
-                sroaVarLookup
-                sroaElidedBoxes
-                sroaKnownUnshared
-                sroaElidedIncs
-                sroaElidedDecs
-                sroaByCallId
-                retSroaByCallId
                 currLetValues
                 activeSroaAccIdx? := none
                 activeSroaReturnsAcc := false
-                unboxCalleePlan? := some uplan
+                unboxCalleePlan? := none
                 unboxByCallId
                 unboxVirtVars
                 unboxLeafReads
                 unboxKnownShared
                 unboxKnownErased
                 unboxOptionTags
+                vtPlan
+                faPlan
             }) do
+              auditZeroAllocIR decl unboxFnName code
               emitCode code
-          -- 2. Emit thin exported ABI wrapper `LEAN_EXPORT lean_object* <baseName>(...)`
+          -- 2. Emit thin exported ABI wrapper `LEAN_EXPORT <retCType> <baseName>(...)`
           emit "LEAN_EXPORT "; emit decl.type.toCType; emit " "; emit baseName
           emitParamList
           withEmitBlock do
-            emit structName; emit " _ur_res = "; emit unboxFnName; emit "("
-            psNoVoid.size.forM fun i _ => do
+            let wArgs ← emitCallWrapperArgsWithUnpack usig.paramShapes
+            emit decl.type.toCType; emit " _res = "; emit unboxFnName; emit "("
+            for h : i in 0...wArgs.size do
               if i > 0 then emit ", "
-              emit psNoVoid[i].binderName
+              emit wArgs[i]
             emitLn ");"
-            emitLn "lean_object* _res;"
-            emitUnboxPackAlloc shape "_ur_res" "_res"
             emitLn "return _res;"
           return ()
 
@@ -3445,6 +4651,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
             unboxKnownErased
             unboxOptionTags
         }) do
+          auditZeroAllocIR decl sroaFnName code
           emitCode code
       -- 2. Emit exported ABI wrapper `LEAN_EXPORT lean_object* <baseName>(...)`
       emit "LEAN_EXPORT "; emit decl.type.toCType; emit " "; emit baseName
@@ -3465,7 +4672,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
         emitLn "return _sroa_res;"
       return ()
 
-    let emitBody : EmitM Unit := do
+    let emitBody (auditName : String) (emitHeader : EmitM Unit) : EmitM Unit := do
       let code ← if isSecret || scrubBytes?.isSome then hoistScalarCtorAllocs code else pure code
       let mut stackLocalOrder := collectStackLocals code
       let mut stackLocals := stackLocalOrder.foldl (init := ({} : Std.HashMap FVarId StackLocalInfo))
@@ -3570,6 +4777,20 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
                 let sl : StackLocalInfo := { fvarId := fv, binderName := bn, ctorInfo := info }
                 stackLocals := stackLocals.insert fv sl
                 stackLocalOrder := stackLocalOrder.push sl
+      let vtPlan :=
+        if compiler.unboxScalars.get opts && !isSecret && scrubBytes?.isNone && !isBoxedName decl.name then
+          UnboxScalars.analyzeValueTypeLowering env decl #[] bodySkipIds
+        else {}
+      let allLocalDecls := (← read).localDecls
+      let faPlan :=
+        if !isSecret && scrubBytes?.isNone && !isBoxedName decl.name then
+          analyzeFixedArrays env allLocalDecls decl
+        else {}
+      for sh in vtPlan.usedShapes do
+        emitUnboxStructTypedef sh
+      for sh in faPlan.usedShapes do
+        emitUnboxStructTypedef sh
+      emitHeader
       withEmitBlock do
         if psNoVoid.size > closureMaxArgs && isBoxedName decl.name then
           psNoVoid.size.forM fun i _ => do
@@ -3579,6 +4800,10 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
           emitLn s!"{structName} {varName};"
         for (structName, varName) in callerUnboxDecls do
           emitLn s!"{structName} {varName};"
+        for (structName, varName) in vtPlan.locals do
+          emitLn s!"{structName} {varName};"
+        for (elemCTy, arrName, arrLen) in faPlan.decls do
+          emitLn s!"{elemCTy} {arrName}[{arrLen}];"
         if let some jpDeclStr := jpSroaDecl? then
           emitLn jpDeclStr
         for sl in stackLocalOrder do
@@ -3615,15 +4840,18 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
             unboxKnownShared
             unboxKnownErased
             unboxOptionTags
+            vtPlan
+            faPlan
         }) do
+          auditZeroAllocIR decl auditName code
           emitCode code
 
     if let some scrubBytes := scrubBytes? then
       let bodyName := baseName ++ "___secret_body"
-      emit "static LEAN_SECRET_FN_ATTR LEAN_SECRET_NO_SSP_ATTR "
-      emit decl.type.toCType; emit " "; emit bodyName
-      emitParamList
-      emitBody
+      emitBody bodyName do
+        emit "static LEAN_SECRET_FN_ATTR LEAN_SECRET_NO_SSP_ATTR "
+        emit decl.type.toCType; emit " "; emit bodyName
+        emitParamList
 
       emit "LEAN_SECRET_FN_ATTR LEAN_SECRET_NO_SSP_ATTR LEAN_EXPORT "
       emit decl.type.toCType; emit " "; emit baseName
@@ -3639,28 +4867,32 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
           emitLn "LEAN_SECRET_WIPE_FRAME(_res);"
         emitLn "return _res;"
     else
-      if isSecret then
-        emit "LEAN_SECRET_FN_ATTR "
-        if doFrameWipe then
-          emit "LEAN_SECRET_NO_SSP_ATTR "
-      if ps.isEmpty then
-        emit "static "
-      else
-        -- make the symbol visible to the interpreter for native execution
-        emit "LEAN_EXPORT "
+      emitBody baseName do
+        if isSecret then
+          emit "LEAN_SECRET_FN_ATTR "
+          if doFrameWipe then
+            emit "LEAN_SECRET_NO_SSP_ATTR "
+        if ps.isEmpty then
+          emit "static "
+        else
+          -- make the symbol visible to the interpreter for native execution
+          emit "LEAN_EXPORT "
 
-      emit decl.type.toCType; emit " "
+        emit decl.type.toCType; emit " "
 
-      if ps.isEmpty then
-        emitCInitName decl.name
-        emit "(void)"
-      else
-        emit baseName
-        emitParamList
-
-      emitBody
+        if ps.isEmpty then
+          emitCInitName decl.name
+          emit "(void)"
+        else
+          emit baseName
+          emitParamList
 
 def emitFns : EmitM Unit := do
+  let env ← getEnv
+  for n in zeroAllocAttr.ext.getState env do
+    if let some impl := getImplementedBy? env n then
+      if !hasZeroAllocAttribute env impl then
+        throwError m!"@[zero_alloc] violation on `{n}`: `@[implemented_by {impl}]` target `{impl}` is not tagged `@[zero_alloc]`"
   (← getLocalDecls).forM go
 where
   go (decl : Decl .impure) : EmitM Unit := do
@@ -3698,6 +4930,119 @@ def emitDeclInit (decl : Decl .impure) (isBuiltin : Bool) : EmitM Unit := do
       emitCName decl.name; emit " = "; emitCInitName decl.name; emitLn "();"
       emitMarkPersistent decl
 
+def isKnownHeaderOnlyStdModule (modName : Name) : Bool :=
+  modName == `Init.System.Volatile ||
+  modName == `Init.Data.MutByteSlice ||
+  modName == `Init.Data.DmaBuf ||
+  modName == `Init.Data.ByteSpan
+
+/--
+Returns `true` if imported module `modIdx` may have local runtime initialization work.
+Modules not scanned by this compiler version are treated conservatively as needing init unless
+they are known pure header-only stdlib modules (`Volatile`, `MutByteSlice`, `DmaBuf`, `ByteSpan`).
+-/
+def modHasLocalRuntimeInit (env : Environment) (modIdx : ModuleIdx) : Bool := Id.run do
+  let modName := env.header.moduleNames[modIdx]!
+  if isKnownHeaderOnlyStdModule modName then
+    return false
+  if !modRuntimeInitScanned env modIdx then
+    return true
+  if modMarkedLocalRuntimeInit env modIdx then
+    return true
+  let some mdata := env.header.moduleData[modIdx]? | return true
+  if mdata.constNames.any (fun n =>
+      isIOUnitInitFn env n ||
+      isIOUnitBuiltinInitFn env n ||
+      hasInitAttr env n ||
+      (getBuiltinInitFnNameFor? env n).isSome ||
+      (getInitFnNameFor? env n).isSome) then
+    return true
+  for sig in impureSigExt.getModuleEntries env modIdx do
+    if sig.params.isEmpty &&
+       !isExtern env sig.name &&
+       !isExternInline env sig.name &&
+       !isClosedTermName env sig.name &&
+       !isSimpleGroundDecl env sig.name then
+      return true
+  return false
+
+/-- Mark `modName` and all its transitive imports active for `phases` as already initialized. -/
+partial def markCoveredImports (env : Environment) (phases : IRPhases) (modName : Name) (covered : NameSet) : NameSet :=
+  if covered.contains modName then covered
+  else
+    let covered := covered.insert modName
+    match env.getModuleIdx? modName with
+    | none => covered
+    | some idx =>
+      match env.header.moduleData[idx]? with
+      | none => covered
+      | some mdata =>
+        mdata.imports.foldl (init := covered) fun acc imp =>
+          if phases == .all || !imp.isMeta then
+            markCoveredImports env phases imp.module acc
+          else
+            acc
+
+/--
+Collect the deduplicated list of imported module initializer calls needed by the current module,
+eliding header-only `@[extern_inline]` modules that have zero local runtime init work whenever
+all of their imports are already transitively initialized by another emitted import (such as `Init`).
+-/
+def collectEffectiveInitCalls (env : Environment) (phases : IRPhases) :
+    EmitM (Array String) := do
+  let activeImports := env.imports.filter fun imp =>
+    phases == .all || imp.isMeta == (phases == .comptime)
+  let mut emitted : NameSet := {}
+  let mut covered : NameSet := {}
+  let mut out : Array String := #[]
+  if phases == .comptime then
+    for imp in activeImports do
+      let some idx := env.getModuleIdx? imp.module
+        | throwError "(internal) import without module index"
+      if !emitted.contains imp.module then
+        emitted := emitted.insert imp.module
+        let pkg? := env.getModulePackageByIdx? idx
+        let fn := mkModuleInitializationFunctionName (phases := .runtime) imp.module pkg?
+        emitLn s!"lean_object* {fn}(uint8_t builtin);"
+        out := out.push fn
+    return out
+  -- Pass 1: emit direct imports that have local runtime init work.
+  for imp in activeImports do
+    let some idx := env.getModuleIdx? imp.module
+      | throwError "(internal) import without module index"
+    if modHasLocalRuntimeInit env idx then
+      if !emitted.contains imp.module && !covered.contains imp.module then
+        emitted := emitted.insert imp.module
+        covered := markCoveredImports env phases imp.module covered
+        let pkg? := env.getModulePackageByIdx? idx
+        let fn := mkModuleInitializationFunctionName
+          (phases := if phases == .all then .all else phases)
+          imp.module pkg?
+        emitLn s!"lean_object* {fn}(uint8_t builtin);"
+        out := out.push fn
+  -- Pass 2: for direct imports with no local runtime init work, only emit them if at least one
+  -- of their own phase-active imports is NOT yet transitively covered.
+  let allImportsCovered (idx : ModuleIdx) : Bool :=
+    match env.header.moduleData[idx]? with
+    | none => false
+    | some mdata => mdata.imports.all fun sub =>
+        (phases != .all && sub.isMeta) || covered.contains sub.module
+  for imp in activeImports do
+    if emitted.contains imp.module || covered.contains imp.module then
+      continue
+    let some idx := env.getModuleIdx? imp.module
+      | throwError "(internal) import without module index"
+    if !allImportsCovered idx then
+      emitted := emitted.insert imp.module
+      covered := markCoveredImports env phases imp.module covered
+      let pkg? := env.getModulePackageByIdx? idx
+      let fn := mkModuleInitializationFunctionName
+        (phases := if phases == .all then .all else phases)
+        imp.module pkg?
+      emitLn s!"lean_object* {fn}(uint8_t builtin);"
+      out := out.push fn
+  return out
+
 /--
 Emits the module initializer for the given phases. Across all phases, the initializers of a module
 reference those of every direct import, so its native code cannot be loaded without theirs;
@@ -3706,15 +5051,7 @@ importing interpreted ones.
 -/
 def emitInitFn (phases : IRPhases) : EmitM Unit := do
   let env ← getEnv
-  let impInitFns ← env.imports.filterMapM fun imp => do
-    if phases != .all && imp.isMeta != (phases == .comptime) then
-      return none
-    let some idx := env.getModuleIdx? imp.module
-      | throwError "(internal) import without module index" -- should be unreachable
-    let pkg? := env.getModulePackageByIdx? idx
-    let fn := mkModuleInitializationFunctionName (phases := if phases == .all then .all else if imp.isMeta then .runtime else phases) imp.module pkg?
-    emitLn s!"lean_object* {fn}(uint8_t builtin);"
-    return some fn
+  let impInitFns ← collectEffectiveInitCalls env phases
   -- Every module initializes the runtime for itself so that external users of a Lean library do
   -- not have to. Modules using the `Lean` package call the full `lean_initialize` instead as
   -- module visibility can hide such an import from downstream modules (including the final
@@ -3753,13 +5090,7 @@ def emitInitFn (phases : IRPhases) : EmitM Unit := do
 /-- Init function used before phase split under module system, keep for compatibility. -/
 def emitLegacyInitFn : EmitM Unit := do
   let env ← getEnv
-  let impInitFns ← env.imports.filterMapM fun imp => do
-    let some idx := env.getModuleIdx? imp.module
-      | throwError "(internal) import without module index" -- should be unreachable
-    let pkg? := env.getModulePackageByIdx? idx
-    let fn := mkModuleInitializationFunctionName imp.module pkg?
-    emitLn s!"lean_object* {fn}(uint8_t builtin);"
-    return some fn
+  let impInitFns ← collectEffectiveInitCalls env .all
   let initialized := s!"_G_initialized"
   emitLns [
     s!"static bool {initialized} = false;",
@@ -3942,6 +5273,8 @@ def prepareLoopAccPlans (localDecls : Array (Decl .impure)) :
       continue
     if isSecretFnForCodegen env decl.name || (Secret.getSecretScrubBytes? env decl.name).isSome then
       continue
+    if (UnboxScalars.getUnboxSig? env decl.name).isSome || (UnboxScalars.getUnboxReturnShape? env decl.name).isSome then
+      continue
     if let some plan ← StackAlloc.analyzeLoopAcc decl then
       let (structName, typedef?) ← getOrCreateSroaStruct plan.leaves
       plans := plans.insert decl.name (structName, plan)
@@ -3984,7 +5317,7 @@ def prepareReturnSroaPlans (localDecls : Array (Decl .impure))
       continue
     if isSecretFnForCodegen env decl.name || (Secret.getSecretScrubBytes? env decl.name).isSome then
       continue
-    if compiler.unboxScalars.get (← getOptions) && (UnboxScalars.getUnboxReturnShape? env decl.name).isSome then
+    if (UnboxScalars.getUnboxSig? env decl.name).isSome || (UnboxScalars.getUnboxReturnShape? env decl.name).isSome then
       continue
     if let some plan ← StackAlloc.analyzeReturnSroa planOnly decl then
       let (structName, typedef?) ← getOrCreateSroaStruct plan.leaves

@@ -559,7 +559,7 @@ data, so control flow and memory indexing may depend on it.
 From the perspective of Lean's type system, this annotation has no effect. The compiler checks it.
 -/
 @[builtin_term_parser] def pub := leading_parser
-  "@pub " >> termParser leadPrec
+  atomic ("@" >> checkNoWsBefore >> nonReservedSymbol "pub ") >> termParser leadPrec
 /--
 `declassify% "reason" x` is `x`, explicitly crossing from secret taint to public data inside a
 `@[secret]` declaration after a constant-time value barrier.
